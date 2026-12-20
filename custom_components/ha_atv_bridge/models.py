@@ -59,6 +59,19 @@ class MediaSnapshot:
     supported_actions: list[str] = field(default_factory=list)
     artwork_url: str | None = None
     artwork_hash: str | None = None
+    artwork_size: int | None = None
+    artwork_mime: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ReadyArtwork:
+    """Validated, complete artwork bytes ready to be served by HA's proxy."""
+
+    data: bytes
+    content_type: str
+    content_hash: str
+    source_key: str
+    source_url: str | None = None
 
 
 @dataclass(slots=True)
@@ -203,6 +216,8 @@ def parse_media_snapshot(data: dict[str, Any] | None) -> MediaSnapshot:
         supported_actions=[str(a) for a in raw_actions],
         artwork_url=_opt_str(data.get("artwork_url")),
         artwork_hash=_opt_str(data.get("artwork_hash")),
+        artwork_size=_opt_int(data.get("artwork_size")),
+        artwork_mime=_opt_str(data.get("artwork_mime")),
     )
 
 

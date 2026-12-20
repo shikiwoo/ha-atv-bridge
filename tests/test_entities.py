@@ -12,6 +12,7 @@ pytest.importorskip("homeassistant")
 from custom_components.ha_atv_bridge.binary_sensor import (  # noqa: E402
     NotificationListenerBinarySensor,
 )
+from custom_components.ha_atv_bridge.client import compute_artwork_hash  # noqa: E402
 from custom_components.ha_atv_bridge.const import (  # noqa: E402
     CONF_DEVICE_ID,
     CONF_MODEL,
@@ -24,6 +25,7 @@ from custom_components.ha_atv_bridge.models import (  # noqa: E402
     BridgeState,
     HealthSnapshot,
     MediaSnapshot,
+    ReadyArtwork,
     StateSnapshot,
     SubsystemStatus,
 )
@@ -61,8 +63,7 @@ class FakeCoordinator:
         self.recovery = FakeRecovery()
         self.sent_commands: list[str] = []
         self.last_update_success = True
-        self.artwork_response: tuple[bytes | None, str | None] = (None, None)
-        self.artwork_fetch_calls = 0
+        self.ready_artwork: ReadyArtwork | None = None
 
     @property
     def derived_health(self) -> str:
@@ -70,10 +71,6 @@ class FakeCoordinator:
 
     async def async_send_command(self, action: str) -> None:
         self.sent_commands.append(action)
-
-    async def async_fetch_artwork(self) -> tuple[bytes | None, str | None]:
-        self.artwork_fetch_calls += 1
-        return self.artwork_response
 
 
 def _healthy_health() -> HealthSnapshot:
@@ -258,66 +255,53 @@ def test_notification_listener_binary_sensor() -> None:
     assert bs_off.available is False
 
 
-async def test_media_player_artwork_properties_fallback_and_cache(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from homeassistant.components.media_player import MediaPlayerEntity
-
-    url_calls: list[str] = []
-
-    async def fake_super_get_media_image(
-        self: BridgeMediaPlayer,
-    ) -> tuple[bytes | None, str | None]:
-        url_calls.append(self.media_image_url or "")
-        return (None, None)
-
-    monkeypatch.setattr(MediaPlayerEntity, "async_get_media_image", fake_super_get_media_image)
-
-    # Local artwork only
+async def test_media_player_artwork_properties_atomic_serving() -> None:
     local_jpeg = b"\xff\xd8\xff\xe0LOCALJPEG\xff\xd9"
+    local_hash = compute_artwork_hash(local_jpeg)
+
+    # Playing with unvalidated advertised hash exposes NO picture until ready_artwork is set.
     local_state = BridgeState(
         connected=True,
         device_id="dev-123",
         state=StateSnapshot(
             screen_on=True,
-            media=MediaSnapshot(state="playing", artwork_hash="abcd1234abcd1234"),
+            media=MediaSnapshot(state="playing", artwork_hash=local_hash),
         ),
         health=_healthy_health(),
     )
     coord = FakeCoordinator(local_state)
-    coord.artwork_response = (local_jpeg, "image/jpeg")
     mp = BridgeMediaPlayer(coord)
     assert mp.media_image_remotely_accessible is False
     assert mp.media_image_url is None
-    assert mp.media_image_hash == "abcd1234abcd1234"
-    assert await mp.async_get_media_image() == (local_jpeg, "image/jpeg")
-    # Cached hit avoids refetch
-    assert await mp.async_get_media_image() == (local_jpeg, "image/jpeg")
-    assert coord.artwork_fetch_calls == 1
+    assert mp.media_image_hash is None
+    assert await mp.async_get_media_image() == (None, None)
 
-    # Remote URL failing falls back to local TV artwork
-    fallback_jpeg = b"\xff\xd8\xff\xe0FALLBACKJPEG\xff\xd9"
-    both_state = BridgeState(
-        connected=True,
-        device_id="dev-123",
-        state=StateSnapshot(
-            screen_on=True,
-            media=MediaSnapshot(
-                state="playing",
-                artwork_url="https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg",
-                artwork_hash="1111222233334444",
-            ),
-        ),
-        health=_healthy_health(),
+    # Once coordinator publishes validated ReadyArtwork, hash and bytes appear atomically.
+    coord.ready_artwork = ReadyArtwork(
+        data=local_jpeg,
+        content_type="image/jpeg",
+        content_hash=local_hash,
+        source_key=f"|{local_hash}|",
+        source_url=None,
     )
-    coord.data = both_state
-    coord.artwork_response = (fallback_jpeg, "image/jpeg")
-    assert mp.media_image_url == "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg"
-    assert mp.media_image_hash is not None
-    assert mp.media_image_hash != "abcd1234abcd1234"
-    assert await mp.async_get_media_image() == (fallback_jpeg, "image/jpeg")
-    assert url_calls == ["https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg"]
-    assert coord.artwork_fetch_calls == 2
+    assert mp.media_image_url is None
+    assert mp.media_image_hash == local_hash
+    assert await mp.async_get_media_image() == (local_jpeg, "image/jpeg")
+
+    # Remote-backed ReadyArtwork exposes source_url and content SHA-256 hash.
+    remote_jpeg = b"\xff\xd8\xff\xe0REMOTEJPEG\xff\xd9"
+    remote_hash = compute_artwork_hash(remote_jpeg)
+    remote_url = "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg"
+    coord.ready_artwork = ReadyArtwork(
+        data=remote_jpeg,
+        content_type="image/jpeg",
+        content_hash=remote_hash,
+        source_key=f"{remote_url}|",
+        source_url=remote_url,
+    )
+    assert mp.media_image_url == remote_url
+    assert mp.media_image_hash == remote_hash
+    assert await mp.async_get_media_image() == (remote_jpeg, "image/jpeg")
 
     # Cleared when idle, screen off, or disconnected
     for inactive in (
@@ -328,8 +312,8 @@ async def test_media_player_artwork_properties_fallback_and_cache(
                 screen_on=True,
                 media=MediaSnapshot(
                     state="idle",
-                    artwork_url="https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg",
-                    artwork_hash="1111222233334444",
+                    artwork_url=remote_url,
+                    artwork_hash=remote_hash,
                 ),
             ),
             health=_healthy_health(),
@@ -339,7 +323,7 @@ async def test_media_player_artwork_properties_fallback_and_cache(
             device_id="dev-123",
             state=StateSnapshot(
                 screen_on=False,
-                media=MediaSnapshot(state="playing", artwork_hash="1111222233334444"),
+                media=MediaSnapshot(state="playing", artwork_hash=remote_hash),
             ),
             health=_healthy_health(),
         ),
@@ -348,7 +332,7 @@ async def test_media_player_artwork_properties_fallback_and_cache(
             device_id="dev-123",
             state=StateSnapshot(
                 screen_on=True,
-                media=MediaSnapshot(state="playing", artwork_hash="1111222233334444"),
+                media=MediaSnapshot(state="playing", artwork_hash=remote_hash),
             ),
             health=_healthy_health(),
         ),
@@ -359,42 +343,9 @@ async def test_media_player_artwork_properties_fallback_and_cache(
         assert await mp.async_get_media_image() == (None, None)
 
 
-async def test_media_player_rejects_truncated_artwork_and_falls_back(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from homeassistant.components.media_player import MediaPlayerEntity
-
-    valid_local = b"\xff\xd8\xff\xe0VALIDLOCAL\xff\xd9"
-    truncated_remote = (b"\xff\xd8\xff\xe0" + b"\x11" * 100 + b"\xff\xd9")[:-6]
-
-    async def fake_truncated_remote(
-        self: BridgeMediaPlayer,
-    ) -> tuple[bytes | None, str | None]:
-        return (truncated_remote, "image/jpeg")
-
-    monkeypatch.setattr(MediaPlayerEntity, "async_get_media_image", fake_truncated_remote)
-
+async def test_media_player_refuses_corrupt_ready_artwork() -> None:
+    truncated = (b"\xff\xd8\xff\xe0" + b"\x11" * 100 + b"\xff\xd9")[:-68]
     state = BridgeState(
-        connected=True,
-        device_id="dev-123",
-        state=StateSnapshot(
-            screen_on=True,
-            media=MediaSnapshot(
-                state="playing",
-                artwork_url="https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg",
-                artwork_hash="deadbeef01234567",
-            ),
-        ),
-        health=_healthy_health(),
-    )
-    coord = FakeCoordinator(state)
-    coord.artwork_response = (valid_local, "image/jpeg")
-    mp = BridgeMediaPlayer(coord)
-    assert await mp.async_get_media_image() == (valid_local, "image/jpeg")
-    assert coord.artwork_fetch_calls == 1
-
-    # Local truncated artwork is rejected and not cached.
-    local_only = BridgeState(
         connected=True,
         device_id="dev-123",
         state=StateSnapshot(
@@ -403,8 +354,15 @@ async def test_media_player_rejects_truncated_artwork_and_falls_back(
         ),
         health=_healthy_health(),
     )
-    coord.data = local_only
-    coord.artwork_response = (truncated_remote, "image/jpeg")
+    coord = FakeCoordinator(state)
+    coord.ready_artwork = ReadyArtwork(
+        data=truncated,
+        content_type="image/jpeg",
+        content_hash=compute_artwork_hash(truncated),
+        source_key="bad",
+        source_url=None,
+    )
+    mp = BridgeMediaPlayer(coord)
+    assert mp.media_image_url is None
+    assert mp.media_image_hash is None
     assert await mp.async_get_media_image() == (None, None)
-    assert await mp.async_get_media_image() == (None, None)
-    assert coord.artwork_fetch_calls == 3

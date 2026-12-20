@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import logging
 from datetime import UTC, datetime
 from typing import Any
@@ -30,6 +29,7 @@ from .const import (
 )
 from .coordinator import BridgeCoordinator
 from .entity import BridgeEntity
+from .models import ReadyArtwork
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -75,8 +75,6 @@ class BridgeMediaPlayer(BridgeEntity, MediaPlayerEntity):
     def __init__(self, coordinator: BridgeCoordinator) -> None:
         super().__init__(coordinator)
         self._attr_unique_id = f"{self._device_id}_media_player"
-        self._cached_image_hash: str | None = None
-        self._cached_image: tuple[bytes | None, str | None] = (None, None)
 
     @property
     def available(self) -> bool:
@@ -190,84 +188,51 @@ class BridgeMediaPlayer(BridgeEntity, MediaPlayerEntity):
         """Return active media app display name."""
         return self.coordinator.data.state.media.app_name
 
-    def _has_active_artwork(self) -> bool:
+    def _active_ready_artwork(self) -> ReadyArtwork | None:
         if not self.coordinator.data.connected:
-            return False
+            return None
         resolved, _ = self._resolve_state_and_source()
         if resolved not in (
             MediaPlayerState.PLAYING,
             MediaPlayerState.PAUSED,
             MediaPlayerState.BUFFERING,
         ):
-            return False
-        media = self.coordinator.data.state.media
-        return bool(media.artwork_url or media.artwork_hash)
+            return None
+        artwork = self.coordinator.ready_artwork
+        if artwork is None:
+            return None
+        if not is_valid_image_bytes(
+            artwork.data,
+            artwork.content_type,
+            expected_hash=artwork.content_hash,
+        ):
+            _LOGGER.debug(
+                "Refusing to expose invalid ready artwork (hash=%s, bytes=%d, content_type=%s)",
+                artwork.content_hash,
+                len(artwork.data),
+                artwork.content_type,
+            )
+            return None
+        return artwork
 
     @property
     def media_image_url(self) -> str | None:
-        """Return external artwork URL for the currently playing media."""
-        if not self._has_active_artwork():
-            return None
-        return self.coordinator.data.state.media.artwork_url
+        """Return validated external artwork URL for the currently playing media."""
+        artwork = self._active_ready_artwork()
+        return artwork.source_url if artwork is not None else None
 
     @property
     def media_image_hash(self) -> str | None:
-        """Return a stable cache-busting hash for the active media artwork."""
-        if not self._has_active_artwork():
-            return None
-        media = self.coordinator.data.state.media
-        if media.artwork_url and media.artwork_hash:
-            return hashlib.sha256(
-                f"{media.artwork_url}|{media.artwork_hash}".encode()
-            ).hexdigest()[:16]
-        if media.artwork_hash:
-            return media.artwork_hash
-        if media.artwork_url:
-            return hashlib.sha256(media.artwork_url.encode()).hexdigest()[:16]
-        return None
+        """Return content SHA-256 hash only once artwork bytes are complete and validated."""
+        artwork = self._active_ready_artwork()
+        return artwork.content_hash if artwork is not None else None
 
     async def async_get_media_image(self) -> tuple[bytes | None, str | None]:
-        """Fetch artwork from remote URL, falling back to authenticated TV endpoint."""
-        if not self._has_active_artwork():
+        """Serve only complete, validated, in-memory artwork bytes for the current hash."""
+        artwork = self._active_ready_artwork()
+        if artwork is None:
             return None, None
-
-        cache_key = self.media_image_hash
-        if cache_key and cache_key == self._cached_image_hash:
-            return self._cached_image
-
-        media = self.coordinator.data.state.media
-        image: bytes | None = None
-        content_type: str | None = None
-        if media.artwork_url:
-            image, content_type = await super().async_get_media_image()
-            if image is not None and not is_valid_image_bytes(image, content_type):
-                _LOGGER.debug(
-                    "Rejected invalid or truncated remote artwork from %s "
-                    "(%d bytes, content_type=%s, tail=%s)",
-                    media.artwork_url,
-                    len(image),
-                    content_type,
-                    image[-4:].hex(),
-                )
-                image, content_type = None, None
-        if image is None and media.artwork_hash:
-            image, content_type = await self.coordinator.async_fetch_artwork()
-            if image is not None and not is_valid_image_bytes(image, content_type):
-                _LOGGER.debug(
-                    "Rejected invalid or truncated local artwork "
-                    "(hash=%s, %d bytes, content_type=%s, tail=%s)",
-                    media.artwork_hash,
-                    len(image),
-                    content_type,
-                    image[-4:].hex(),
-                )
-                image, content_type = None, None
-
-        if image is not None and cache_key:
-            self._cached_image_hash = cache_key
-            self._cached_image = (image, content_type)
-
-        return image, content_type
+        return artwork.data, artwork.content_type
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:

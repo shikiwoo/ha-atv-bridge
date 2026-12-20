@@ -112,15 +112,39 @@ class BridgeStateStore(
         updateMedia(MediaSnapshot.IDLE, activeSessionCount)
     }
 
-    fun updateMediaArtworkHash(artworkHash: String?) {
+    fun updateMediaArtwork(
+        artworkHash: String?,
+        artworkSize: Int?,
+        artworkMime: String?,
+    ) {
         _state.update { current ->
             if (artworkHash != null &&
                 current.media.state in setOf(MediaState.IDLE, MediaState.STOPPED)
             ) {
                 return@update current
             }
-            current.copy(media = current.media.copy(artworkHash = artworkHash))
+            if (artworkHash == null) {
+                current.copy(
+                    media = current.media.copy(
+                        artworkHash = null,
+                        artworkSize = null,
+                        artworkMime = null,
+                    ),
+                )
+            } else {
+                current.copy(
+                    media = current.media.copy(
+                        artworkHash = artworkHash,
+                        artworkSize = artworkSize,
+                        artworkMime = artworkMime,
+                    ),
+                )
+            }
         }
+    }
+
+    fun updateMediaArtworkHash(artworkHash: String?) {
+        updateMediaArtwork(artworkHash = artworkHash, artworkSize = null, artworkMime = null)
     }
 
     fun updatePower(screenOn: Boolean) {

@@ -11,7 +11,9 @@ import logging
 import ssl
 import time
 from collections.abc import Awaitable, Callable
+from io import BytesIO
 from typing import Any, NoReturn
+from urllib.parse import quote
 
 import aiohttp
 
@@ -364,22 +366,61 @@ _GIF_SIGS = (b"GIF87a", b"GIF89a")
 _GIF_TRAILER = b"\x3b"
 
 
-def is_valid_image_bytes(data: bytes, content_type: str | None = None) -> bool:
-    """Validate image framing/end markers without external dependencies."""
+def compute_artwork_hash(data: bytes) -> str:
+    """Return the 16-char lowercase hex SHA-256 digest of artwork bytes."""
+    return hashlib.sha256(data).hexdigest()[:16]
+
+
+def _normalize_mime(content_type: str | None) -> str:
+    ct = (content_type or "").split(";", 1)[0].strip().lower()
+    if ct in ("image/jpg", "image/pjpeg", "image/x-jpeg"):
+        return "image/jpeg"
+    return ct
+
+
+def verify_image_with_pillow(data: bytes) -> bool:
+    """Fully decode image bytes with Pillow when available (blocking; run in executor)."""
+    try:
+        from PIL import Image  # type: ignore[import-not-found]
+    except ImportError:
+        return True
+
+    try:
+        with Image.open(BytesIO(data)) as img:
+            img.load()
+        return True
+    except Exception as err:
+        _LOGGER.debug("Pillow rejected image (%d bytes): %s", len(data), err)
+        return False
+
+
+def is_valid_image_bytes(
+    data: bytes,
+    content_type: str | None = None,
+    *,
+    expected_size: int | None = None,
+    expected_hash: str | None = None,
+) -> bool:
+    """Validate image framing, end markers, and optional size/hash without external deps."""
     if not data:
         return False
 
-    ct = (content_type or "").split(";", 1)[0].strip().lower()
+    if expected_size is not None and len(data) != expected_size:
+        return False
+    if expected_hash is not None and compute_artwork_hash(data) != expected_hash.strip().lower():
+        return False
 
-    if ct in ("image/jpeg", "image/jpg"):
+    ct = _normalize_mime(content_type)
+
+    if ct == "image/jpeg":
         return len(data) >= 4 and data.startswith(_JPEG_SOI) and data.endswith(_JPEG_EOI)
     if ct == "image/png":
         return len(data) >= 20 and data.startswith(_PNG_SIG) and data.endswith(_PNG_IEND)
     if ct == "image/webp":
         if len(data) < 12 or data[:4] != b"RIFF" or data[8:12] != b"WEBP":
             return False
-        expected_size = 8 + int.from_bytes(data[4:8], "little")
-        return len(data) >= expected_size
+        expected_len = 8 + int.from_bytes(data[4:8], "little")
+        return len(data) >= expected_len
     if ct == "image/gif":
         return len(data) >= 7 and data[:6] in _GIF_SIGS and data.endswith(_GIF_TRAILER)
 
@@ -389,13 +430,111 @@ def is_valid_image_bytes(data: bytes, content_type: str | None = None) -> bool:
         if data.startswith(_PNG_SIG):
             return len(data) >= 20 and data.endswith(_PNG_IEND)
         if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
-            expected_size = 8 + int.from_bytes(data[4:8], "little")
-            return len(data) >= expected_size
+            expected_len = 8 + int.from_bytes(data[4:8], "little")
+            return len(data) >= expected_len
         if len(data) >= 7 and data[:6] in _GIF_SIGS:
             return data.endswith(_GIF_TRAILER)
         return False
 
     return ct.startswith("image/")
+
+
+async def _async_read_validated_image(
+    resp: aiohttp.ClientResponse,
+    url: str,
+    *,
+    expected_size: int | None = None,
+    expected_hash: str | None = None,
+    expected_mime: str | None = None,
+) -> tuple[bytes | None, str | None]:
+    if resp.status == 404:
+        return None, None
+    if resp.status != 200:
+        _LOGGER.debug("Artwork fetch from %s returned HTTP %s", url, resp.status)
+        return None, None
+    if resp.content_length is not None and resp.content_length > MAX_ARTWORK_BYTES:
+        _LOGGER.warning(
+            "Artwork from %s exceeded %d bytes (Content-Length=%d); ignoring",
+            url,
+            MAX_ARTWORK_BYTES,
+            resp.content_length,
+        )
+        return None, None
+    if expected_size is not None and expected_size > MAX_ARTWORK_BYTES:
+        _LOGGER.warning(
+            "Advertised artwork size %d from %s exceeded %d bytes; ignoring",
+            expected_size,
+            url,
+            MAX_ARTWORK_BYTES,
+        )
+        return None, None
+
+    chunks = bytearray()
+    async for chunk in resp.content.iter_any():
+        chunks.extend(chunk)
+        if len(chunks) > MAX_ARTWORK_BYTES:
+            _LOGGER.warning(
+                "Artwork from %s exceeded %d bytes; ignoring",
+                url,
+                MAX_ARTWORK_BYTES,
+            )
+            return None, None
+    data = bytes(chunks)
+    if not data:
+        return None, None
+
+    if (
+        resp.content_length is not None
+        and "Content-Encoding" not in resp.headers
+        and len(data) != resp.content_length
+    ):
+        _LOGGER.debug(
+            "Rejected artwork from %s due to Content-Length mismatch: got %d, expected %d",
+            url,
+            len(data),
+            resp.content_length,
+        )
+        return None, None
+
+    content_type = resp.content_type or expected_mime or "image/jpeg"
+    norm_ct = _normalize_mime(content_type)
+    if expected_mime is not None and norm_ct != _normalize_mime(expected_mime):
+        _LOGGER.debug(
+            "Rejected artwork from %s due to MIME mismatch: got %s, expected %s",
+            url,
+            content_type,
+            expected_mime,
+        )
+        return None, None
+
+    tail_hex = data[-4:].hex()
+    _LOGGER.debug(
+        "Fetched artwork from %s: %d bytes (Content-Length=%s, content_type=%s, tail=%s)",
+        url,
+        len(data),
+        resp.content_length,
+        content_type,
+        tail_hex,
+    )
+    if not is_valid_image_bytes(
+        data,
+        content_type,
+        expected_size=expected_size,
+        expected_hash=expected_hash,
+    ):
+        _LOGGER.debug(
+            "Rejected invalid or truncated artwork from %s: %d bytes "
+            "(Content-Length=%s, expected_size=%s, expected_hash=%s, content_type=%s, tail=%s)",
+            url,
+            len(data),
+            resp.content_length,
+            expected_size,
+            expected_hash,
+            content_type,
+            tail_hex,
+        )
+        return None, None
+    return data, content_type
 
 
 async def async_fetch_artwork(
@@ -404,11 +543,16 @@ async def async_fetch_artwork(
     token: str,
     cert_fp: str,
     *,
+    expected_hash: str | None = None,
+    expected_size: int | None = None,
+    expected_mime: str | None = None,
     session: aiohttp.ClientSession | None = None,
     timeout: float = 10.0,
 ) -> tuple[bytes | None, str | None]:
     """Fetch GET /api/v1/artwork using pinned TLS and Bearer auth."""
     url = f"https://{_format_host(host)}:{port}{API_ARTWORK_PATH}"
+    if expected_hash:
+        url = f"{url}?hash={quote(expected_hash, safe='')}"
     try:
         fingerprint = _build_pinned_fingerprint(cert_fp)
     except ValueError as err:
@@ -423,54 +567,13 @@ async def async_fetch_artwork(
         async with active_session.get(
             url, headers=headers, ssl=fingerprint, timeout=client_timeout
         ) as resp:
-            if resp.status == 404:
-                return None, None
-            if resp.status != 200:
-                _LOGGER.debug("Artwork fetch from %s returned HTTP %s", url, resp.status)
-                return None, None
-            if resp.content_length is not None and resp.content_length > MAX_ARTWORK_BYTES:
-                _LOGGER.warning(
-                    "Artwork from %s exceeded %d bytes (Content-Length=%d); ignoring",
-                    url,
-                    MAX_ARTWORK_BYTES,
-                    resp.content_length,
-                )
-                return None, None
-            chunks = bytearray()
-            async for chunk in resp.content.iter_any():
-                chunks.extend(chunk)
-                if len(chunks) > MAX_ARTWORK_BYTES:
-                    _LOGGER.warning(
-                        "Artwork from %s exceeded %d bytes; ignoring",
-                        url,
-                        MAX_ARTWORK_BYTES,
-                    )
-                    return None, None
-            data = bytes(chunks)
-            if not data:
-                return None, None
-            content_type = resp.content_type or "image/jpeg"
-            tail_hex = data[-4:].hex()
-            _LOGGER.debug(
-                "Fetched artwork from %s: %d bytes (Content-Length=%s, content_type=%s, tail=%s)",
+            return await _async_read_validated_image(
+                resp,
                 url,
-                len(data),
-                resp.content_length,
-                content_type,
-                tail_hex,
+                expected_size=expected_size,
+                expected_hash=expected_hash,
+                expected_mime=expected_mime,
             )
-            if not is_valid_image_bytes(data, content_type):
-                _LOGGER.debug(
-                    "Rejected invalid or truncated artwork from %s: %d bytes "
-                    "(Content-Length=%s, content_type=%s, tail=%s)",
-                    url,
-                    len(data),
-                    resp.content_length,
-                    content_type,
-                    tail_hex,
-                )
-                return None, None
-            return data, content_type
     except aiohttp.ServerFingerprintMismatch as err:
         _LOGGER.warning(
             "Certificate fingerprint mismatch fetching artwork from %s: expected %s, got %s",
@@ -481,6 +584,27 @@ async def async_fetch_artwork(
         return None, None
     except (TimeoutError, aiohttp.ClientError, OSError) as err:
         _LOGGER.debug("Failed fetching artwork from %s: %s", url, err)
+        return None, None
+    finally:
+        if owns_session:
+            await active_session.close()
+
+
+async def async_fetch_remote_artwork(
+    url: str,
+    *,
+    session: aiohttp.ClientSession | None = None,
+    timeout: float = 10.0,
+) -> tuple[bytes | None, str | None]:
+    """Fetch an external http(s) artwork URL and validate the full image body."""
+    client_timeout = aiohttp.ClientTimeout(total=timeout)
+    owns_session = session is None
+    active_session = session or aiohttp.ClientSession(timeout=client_timeout)
+    try:
+        async with active_session.get(url, timeout=client_timeout) as resp:
+            return await _async_read_validated_image(resp, url)
+    except (TimeoutError, aiohttp.ClientError, OSError) as err:
+        _LOGGER.debug("Failed fetching remote artwork from %s: %s", url, err)
         return None, None
     finally:
         if owns_session:
@@ -814,7 +938,12 @@ class BridgeWsClient:
         await ws.send_json(frame)
 
     async def async_fetch_artwork(
-        self, timeout: float = 10.0
+        self,
+        *,
+        expected_hash: str | None = None,
+        expected_size: int | None = None,
+        expected_mime: str | None = None,
+        timeout: float = 10.0,
     ) -> tuple[bytes | None, str | None]:
         """Fetch active media artwork bytes from the TV bridge."""
         reusable_session = (
@@ -827,6 +956,9 @@ class BridgeWsClient:
             port=self._port,
             token=self._token,
             cert_fp=self._cert_fp,
+            expected_hash=expected_hash,
+            expected_size=expected_size,
+            expected_mime=expected_mime,
             session=reusable_session,
             timeout=timeout,
         )

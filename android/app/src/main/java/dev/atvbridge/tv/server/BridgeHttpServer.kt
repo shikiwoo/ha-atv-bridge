@@ -350,6 +350,17 @@ class BridgeHttpServer(
                         )
                         return@get
                     }
+                    val requestedHash = call.request.queryParameters["hash"]
+                        ?.trim()
+                        ?.takeIf { it.isNotEmpty() }
+                    if (requestedHash != null && artwork.hash != requestedHash) {
+                        call.respondError(
+                            HttpStatusCode.NotFound,
+                            "artwork_hash_mismatch",
+                            "Requested artwork hash is no longer active",
+                        )
+                        return@get
+                    }
                     if (!ArtworkValidator.isValidImageBytes(artwork.bytes, artwork.contentType)) {
                         Log.w(
                             TAG,

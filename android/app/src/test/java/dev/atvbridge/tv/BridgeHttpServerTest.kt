@@ -359,6 +359,16 @@ class BridgeHttpServerTest {
             assertTrue(largeBytes.contentEquals(largeBody))
             assertEquals(0xFF.toByte(), largeBody[largeBody.size - 2])
             assertEquals(0xD9.toByte(), largeBody[largeBody.size - 1])
+
+            // Optional ?hash= query parameter returns 200 on match and 404 on mismatch
+            val matchingHashConn = openConn("/api/v1/artwork?hash=${largeStored.hash}", token)
+            assertEquals(200, matchingHashConn.responseCode)
+            matchingHashConn.inputStream.use { it.readBytes() }
+            matchingHashConn.disconnect()
+
+            val mismatchHashConn = openConn("/api/v1/artwork?hash=0000000000000000", token)
+            assertEquals(404, mismatchHashConn.responseCode)
+            mismatchHashConn.disconnect()
         } finally {
             server.stop()
         }

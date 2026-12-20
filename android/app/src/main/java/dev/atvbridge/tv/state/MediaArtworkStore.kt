@@ -1,7 +1,11 @@
 package dev.atvbridge.tv.state
 
 import dev.atvbridge.tv.listener.ArtworkValidator
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -69,5 +73,120 @@ class MediaArtworkStore {
         }
 
         private const val HEX_CHARS = "0123456789abcdef"
+    }
+}
+
+/**
+ * Coordinates atomic two-phase artwork publishing so `state_update` metadata
+ * (`artwork_hash`, `artwork_size`, `artwork_mime`) is only emitted *after*
+ * complete, validated image bytes have been stored in [artworkStore].
+ */
+class ArtworkPublishPipeline(
+    private val artworkStore: MediaArtworkStore,
+    private val stateStore: BridgeStateStore,
+    private val scope: CoroutineScope,
+    private val onPublished: ((ArtworkData) -> Unit)? = null,
+    private val onRejected: ((ByteArray) -> Unit)? = null,
+) {
+    private val generation = AtomicLong(0L)
+
+    @Volatile
+    private var activeJob: Job? = null
+
+    @Volatile
+    private var lastSourceKey: String? = null
+
+    @Volatile
+    private var lastIdentity: String? = null
+
+    @Volatile
+    private var lastHash: String? = null
+
+    @Volatile
+    private var pendingSourceKey: String? = null
+
+    fun hasPendingWork(): Boolean = pendingSourceKey != null && activeJob?.isActive == true
+
+    fun clear() {
+        generation.incrementAndGet()
+        activeJob?.cancel()
+        activeJob = null
+        lastSourceKey = null
+        lastIdentity = null
+        lastHash = null
+        pendingSourceKey = null
+        artworkStore.clear()
+    }
+
+    fun resolveOrSchedule(
+        sourceKey: String?,
+        identity: String,
+        contentType: String = "image/jpeg",
+        encode: suspend () -> ByteArray?,
+    ): ArtworkData? {
+        if (sourceKey == null) {
+            clear()
+            return null
+        }
+
+        val current = artworkStore.current()
+        val cachedHash = lastHash
+        val sameIdentity = identity == lastIdentity &&
+            cachedHash != null &&
+            current != null &&
+            current.hash == cachedHash
+
+        if (sourceKey == lastSourceKey && sameIdentity) {
+            return current
+        }
+
+        if (sourceKey == pendingSourceKey && activeJob?.isActive == true) {
+            return if (sameIdentity) current else null
+        }
+
+        if (!sameIdentity) {
+            artworkStore.clear()
+            lastSourceKey = null
+            lastIdentity = null
+            lastHash = null
+        }
+
+        pendingSourceKey = sourceKey
+        val gen = generation.incrementAndGet()
+        activeJob?.cancel()
+        activeJob = scope.launch {
+            val encoded = encode()
+
+            if (generation.get() != gen) {
+                return@launch
+            }
+
+            if (encoded == null) {
+                pendingSourceKey = null
+                return@launch
+            }
+
+            val entry = artworkStore.update(encoded, contentType)
+            if (entry != null) {
+                if (generation.get() != gen) {
+                    return@launch
+                }
+                lastSourceKey = sourceKey
+                lastIdentity = identity
+                lastHash = entry.hash
+                pendingSourceKey = null
+                stateStore.updateMediaArtwork(
+                    artworkHash = entry.hash,
+                    artworkSize = entry.bytes.size,
+                    artworkMime = entry.contentType,
+                )
+                onPublished?.invoke(entry)
+            } else {
+                pendingSourceKey = null
+                onRejected?.invoke(encoded)
+            }
+        }
+
+        return if (sameIdentity) current else null
     }
 }

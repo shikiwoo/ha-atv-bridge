@@ -142,13 +142,16 @@ on the TV).
 Serves the locally cached artwork image (e.g., extracted from `MediaMetadata` `Bitmap`, `content://` URI, or notification large icon) for the active media session.
 
 - **Required Header:** `Authorization: Bearer <token>` (never pass tokens in query parameters).
+- **Optional Query Parameter:** `?hash=<artwork_hash>` — if provided and the currently cached artwork's hash does not match, the server returns **`404 Not Found`** so clients never fetch stale or mismatched bytes during track transitions.
+- **Atomicity Guarantee:** Only complete, validated image bytes are stored and served. The TV app stores the immutable image bytes in `GET /api/v1/artwork` *before* emitting `artwork_hash`, `artwork_size`, and `artwork_mime` in `state_update`.
 - **Response `200 OK`:** raw image bytes (typically `image/jpeg`), with:
   - `Content-Type: image/jpeg` (or matching image MIME type)
+  - `Content-Length: <artwork_size>`
   - `ETag: "<artwork_hash>"`
   - `Cache-Control: private, max-age=60`
 - **Error Responses:**
   - `401 Unauthorized`: missing, invalid, or revoked bearer token (`{"error": "unauthorized", "message": "..."}`).
-  - `404 Not Found`: no local artwork currently cached (`{"error": "no_artwork", "message": "No active media artwork available"}`).
+  - `404 Not Found`: no valid local artwork currently cached (`{"error": "no_artwork", "message": "..."}`), or requested `?hash=` does not match the active artwork (`{"error": "artwork_hash_mismatch", "message": "..."}`).
 
 ---
 
@@ -228,7 +231,9 @@ Sent whenever power, audio, foreground app, or media state changes (deduplicated
     "playback_speed": 1.0,
     "supported_actions": ["play", "pause", "stop", "next", "previous"],
     "artwork_url": "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg",
-    "artwork_hash": "0123456789abcdef"
+    "artwork_hash": "0123456789abcdef",
+    "artwork_size": 60218,
+    "artwork_mime": "image/jpeg"
   }
 }
 ```
@@ -236,6 +241,9 @@ Sent whenever power, audio, foreground app, or media state changes (deduplicated
 - `supported_actions` lists only transport actions supported by the active `MediaController`.
 - `artwork_url` is an optional external `http://` or `https://` URL (never `content://`, `file://`, or loopback URLs).
 - `artwork_hash` is an optional 16-character lowercase hex SHA-256 digest of the locally cached image served at `GET /api/v1/artwork`.
+- `artwork_size` is an optional integer byte length of the locally cached image served at `GET /api/v1/artwork` (used to detect truncated transfers).
+- `artwork_mime` is an optional MIME type string (e.g., `"image/jpeg"`) matching the `Content-Type` served at `GET /api/v1/artwork`.
+- **Atomic publish order:** On playback start, the TV app emits `state_update` with `state: "playing"`, `title`, etc. immediately without waiting for artwork encoding (leaving `artwork_hash`/`artwork_size`/`artwork_mime` as `null` until ready). Only after the encoded bytes are validated and stored for `GET /api/v1/artwork` does the TV emit a second `state_update` with all three metadata fields set together. Home Assistant fetches and validates the full bytes before exposing `entity_picture` / `media_image_hash`.
 
 #### `health_update` (`HealthUpdatePayload`)
 Sent on connect (inside `hello`), on any subsystem transition, and as a periodic heartbeat (every 60s).

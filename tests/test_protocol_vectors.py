@@ -108,9 +108,10 @@ def _assert_state_schema(payload: dict[str, Any]) -> None:
         "artwork_hash",
     ):
         assert media[opt_str] is None or isinstance(media[opt_str], str)
-    for opt_int in ("duration_ms", "position_ms", "position_ts"):
+    for opt_int in ("duration_ms", "position_ms", "position_ts", "artwork_size"):
         val = media[opt_int]
         assert val is None or (isinstance(val, int) and not isinstance(val, bool))
+    assert media["artwork_mime"] is None or isinstance(media["artwork_mime"], str)
 
 
 def _assert_health_schema(payload: dict[str, Any]) -> None:
@@ -242,6 +243,8 @@ def test_models_parse_vectors(v1_vectors: dict[str, Any]) -> None:
     assert "pause" in playing.media.supported_actions
     assert playing.media.artwork_url == "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg"
     assert playing.media.artwork_hash == "0123456789abcdef"
+    assert playing.media.artwork_size == 60218
+    assert playing.media.artwork_mime == "image/jpeg"
 
     local_art = parse_state_payload(
         v1_vectors["state_update_playing_local_artwork"]["payload"]
@@ -249,6 +252,8 @@ def test_models_parse_vectors(v1_vectors: dict[str, Any]) -> None:
     assert local_art.media.state == "playing"
     assert local_art.media.artwork_url is None
     assert local_art.media.artwork_hash == "a1b2c3d4e5f60718"
+    assert local_art.media.artwork_size == 48120
+    assert local_art.media.artwork_mime == "image/jpeg"
 
     fallback = parse_state_payload(
         v1_vectors["state_update_degraded_audio_fallback"]["payload"]
@@ -308,9 +313,13 @@ def test_models_backward_compat_without_artwork_fields(v1_vectors: dict[str, Any
     state_data = copy.deepcopy(v1_vectors["state_update_playing"]["payload"])
     state_data["media"].pop("artwork_url", None)
     state_data["media"].pop("artwork_hash", None)
+    state_data["media"].pop("artwork_size", None)
+    state_data["media"].pop("artwork_mime", None)
     parsed = parse_state_payload(state_data)
     assert parsed.media.artwork_url is None
     assert parsed.media.artwork_hash is None
+    assert parsed.media.artwork_size is None
+    assert parsed.media.artwork_mime is None
 
 
 @pytest.mark.parametrize(

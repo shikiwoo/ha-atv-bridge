@@ -556,14 +556,11 @@ async def test_media_player_artwork_fallback_and_caching_with_stubs(
                 audio_monitor="active",
             ),
         )
-        fetch_calls = 0
-        tv_jpeg = b"\xff\xd8\xff\xe0TVJPEG\xff\xd9"
-        tv_artwork: tuple[bytes | None, str | None] = (tv_jpeg, "image/jpeg")
+        from custom_components.ha_atv_bridge.client import compute_artwork_hash
+        from custom_components.ha_atv_bridge.models import ReadyArtwork
 
-        async def fake_fetch_artwork() -> tuple[bytes | None, str | None]:
-            nonlocal fetch_calls
-            fetch_calls += 1
-            return tv_artwork
+        tv_jpeg = b"\xff\xd8\xff\xe0TVJPEG\xff\xd9"
+        tv_hash = compute_artwork_hash(tv_jpeg)
 
         coord = types.SimpleNamespace(
             data=BridgeState(
@@ -571,7 +568,7 @@ async def test_media_player_artwork_fallback_and_caching_with_stubs(
                 device_id="dev-123",
                 state=StateSnapshot(
                     screen_on=True,
-                    media=MediaSnapshot(state="playing", artwork_hash="aaaa1111bbbb2222"),
+                    media=MediaSnapshot(state="playing", artwork_hash=tv_hash),
                 ),
                 health=healthy,
             ),
@@ -579,95 +576,64 @@ async def test_media_player_artwork_fallback_and_caching_with_stubs(
             standby_state="off",
             treat_buffering_as_playing=True,
             use_audio_fallback=True,
-            async_fetch_artwork=fake_fetch_artwork,
+            ready_artwork=None,
         )
         entity = media_player_mod.BridgeMediaPlayer(coord)
 
-        # Local TV artwork only + caching
+        # Before coordinator finishes fetching/validating, entity exposes no picture.
         assert entity.media_image_remotely_accessible is False
         assert entity.media_image_url is None
-        assert entity.media_image_hash == "aaaa1111bbbb2222"
-        assert await entity.async_get_media_image() == (tv_jpeg, "image/jpeg")
-        assert await entity.async_get_media_image() == (tv_jpeg, "image/jpeg")
-        assert fetch_calls == 1
+        assert entity.media_image_hash is None
+        assert await entity.async_get_media_image() == (None, None)
 
-        # Remote URL succeeds directly
+        # Once ReadyArtwork is published, hash and bytes appear atomically.
+        coord.ready_artwork = ReadyArtwork(
+            data=tv_jpeg,
+            content_type="image/jpeg",
+            content_hash=tv_hash,
+            source_key=f"|{tv_hash}|",
+            source_url=None,
+        )
+        assert entity.media_image_url is None
+        assert entity.media_image_hash == tv_hash
+        assert await entity.async_get_media_image() == (tv_jpeg, "image/jpeg")
+
+        # Remote-backed ReadyArtwork exposes source_url and content SHA-256 hash.
         remote_jpeg = b"\xff\xd8\xff\xe0REMOTEJPEG\xff\xd9"
-        remote_results.append((remote_jpeg, "image/jpeg"))
-        coord.data = BridgeState(
-            connected=True,
-            device_id="dev-123",
-            state=StateSnapshot(
-                screen_on=True,
-                media=MediaSnapshot(
-                    state="playing",
-                    artwork_url="https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg",
-                ),
-            ),
-            health=healthy,
+        remote_hash = compute_artwork_hash(remote_jpeg)
+        remote_url = "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg"
+        coord.ready_artwork = ReadyArtwork(
+            data=remote_jpeg,
+            content_type="image/jpeg",
+            content_hash=remote_hash,
+            source_key=f"{remote_url}|",
+            source_url=remote_url,
         )
-        assert entity.media_image_url == "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg"
+        assert entity.media_image_url == remote_url
+        assert entity.media_image_hash == remote_hash
         assert await entity.async_get_media_image() == (remote_jpeg, "image/jpeg")
-        assert remote_calls == ["https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg"]
-        assert fetch_calls == 1
 
-        # Remote URL fails -> falls back to TV artwork endpoint
-        fallback_jpeg = b"\xff\xd8\xff\xe0FALLBACKJPEG\xff\xd9"
-        remote_results.append((None, None))
-        tv_artwork = (fallback_jpeg, "image/jpeg")
-        coord.data = BridgeState(
-            connected=True,
-            device_id="dev-123",
-            state=StateSnapshot(
-                screen_on=True,
-                media=MediaSnapshot(
-                    state="paused",
-                    artwork_url="https://i.ytimg.com/vi/abcdefghijk/hqdefault.jpg",
-                    artwork_hash="cccc3333dddd4444",
-                ),
-            ),
-            health=healthy,
+        # Corrupt ReadyArtwork is refused (never served).
+        truncated_remote = (b"\xff\xd8\xff\xe0" + b"\x11" * 100 + b"\xff\xd9")[:-68]
+        coord.ready_artwork = ReadyArtwork(
+            data=truncated_remote,
+            content_type="image/jpeg",
+            content_hash=compute_artwork_hash(truncated_remote),
+            source_key="bad",
+            source_url=None,
         )
-        assert await entity.async_get_media_image() == (fallback_jpeg, "image/jpeg")
-        assert len(remote_calls) == 2
-        assert fetch_calls == 2
-
-        # Remote URL returns truncated JPEG -> falls back to valid local TV artwork
-        truncated_remote = (b"\xff\xd8\xff\xe0" + b"\x11" * 100 + b"\xff\xd9")[:-6]
-        remote_results.append((truncated_remote, "image/jpeg"))
-        coord.data = BridgeState(
-            connected=True,
-            device_id="dev-123",
-            state=StateSnapshot(
-                screen_on=True,
-                media=MediaSnapshot(
-                    state="playing",
-                    artwork_url="https://i.ytimg.com/vi/trunc123456/hqdefault.jpg",
-                    artwork_hash="eeee5555ffff6666",
-                ),
-            ),
-            health=healthy,
-        )
-        assert await entity.async_get_media_image() == (fallback_jpeg, "image/jpeg")
-        assert len(remote_calls) == 3
-        assert fetch_calls == 3
-
-        # Local TV artwork truncated -> rejected and not cached
-        tv_artwork = (truncated_remote, "image/jpeg")
-        coord.data = BridgeState(
-            connected=True,
-            device_id="dev-123",
-            state=StateSnapshot(
-                screen_on=True,
-                media=MediaSnapshot(state="playing", artwork_hash="bad0bad0bad0bad0"),
-            ),
-            health=healthy,
-        )
+        assert entity.media_image_url is None
+        assert entity.media_image_hash is None
         assert await entity.async_get_media_image() == (None, None)
-        assert await entity.async_get_media_image() == (None, None)
-        assert fetch_calls == 5
 
         # Cleared when idle / screen off / disconnected
+        coord.ready_artwork = ReadyArtwork(
+            data=tv_jpeg,
+            content_type="image/jpeg",
+            content_hash=tv_hash,
+            source_key=f"|{tv_hash}|",
+            source_url=None,
+        )
         for inactive_state in (
             BridgeState(
                 connected=True,
@@ -706,5 +672,344 @@ async def test_media_player_artwork_fallback_and_caching_with_stubs(
             assert entity.media_image_hash is None
             assert await entity.async_get_media_image() == (None, None)
     finally:
+        for mod_name in target_modules:
+            sys.modules.pop(mod_name, None)
+
+
+async def test_coordinator_atomic_artwork_publish_no_race(
+    monkeypatch: pytest.MonkeyPatch,
+    tls_cert_and_fp: tuple[Any, str],
+    v1_vectors: dict[str, Any],
+) -> None:
+    """End-to-end test proving entity_picture only publishes once full bytes are validated."""
+    import asyncio
+    import enum
+
+    from aiohttp import web
+    from custom_components.ha_atv_bridge.client import compute_artwork_hash
+    from custom_components.ha_atv_bridge.const import (
+        CONF_CERT_FP,
+        CONF_DEVICE_ID,
+        CONF_HOST,
+        CONF_MODEL,
+        CONF_PORT,
+        CONF_TOKEN,
+    )
+    from custom_components.ha_atv_bridge.models import MediaSnapshot, StateSnapshot
+    from tests.test_client import VALID_TOKEN, MockBridgeServer, _make_jpeg_bytes
+
+    class FakeMediaPlayerState(enum.StrEnum):
+        OFF = "off"
+        IDLE = "idle"
+        PLAYING = "playing"
+        PAUSED = "paused"
+        BUFFERING = "buffering"
+
+    class FakeMediaPlayerEntityFeature(enum.IntFlag):
+        PAUSE = 1
+        STOP = 4096
+        PREVIOUS_TRACK = 16
+        NEXT_TRACK = 32
+        PLAY = 16384
+
+    class FakeMediaPlayerDeviceClass(enum.StrEnum):
+        TV = "tv"
+
+    class FakeMediaType(enum.StrEnum):
+        VIDEO = "video"
+        MUSIC = "music"
+        GAME = "game"
+
+    class FakeMediaPlayerEntity:
+        _attr_media_image_remotely_accessible = False
+
+        @property
+        def entity_picture(self) -> str | None:
+            h = self.media_image_hash
+            if not h:
+                return None
+            return f"/api/media_player_proxy/media_player.tcl_smart_tv_pro?token=tok&cache={h}"
+
+    class FakeCoordinatorEntity:
+        def __class_getitem__(cls, _item: Any) -> type[FakeCoordinatorEntity]:
+            return cls
+
+        def __init__(self, coordinator: Any) -> None:
+            self.coordinator = coordinator
+
+    published_pictures: list[str | None] = []
+    published_states: list[tuple[Any, str | None, str | None]] = []
+
+    class FakeDataUpdateCoordinator:
+        def __class_getitem__(cls, _item: Any) -> type[FakeDataUpdateCoordinator]:
+            return cls
+
+        def __init__(self, hass: Any, logger: Any, **kwargs: Any) -> None:
+            self.hass = hass
+            self.logger = logger
+            self.config_entry = kwargs.get("config_entry")
+            self.data: Any = None
+            self._entity: Any = None
+
+        def async_set_updated_data(self, data: Any) -> None:
+            self.data = data
+            if self._entity is not None:
+                pic = self._entity.entity_picture
+                published_states.append((self._entity.state, self._entity.media_title, pic))
+                if not published_pictures or published_pictures[-1] != pic:
+                    published_pictures.append(pic)
+
+    target_modules = (
+        "custom_components.ha_atv_bridge.coordinator",
+        "custom_components.ha_atv_bridge.entity",
+        "custom_components.ha_atv_bridge.media_player",
+    )
+    fake_modules: dict[str, types.ModuleType] = {
+        "homeassistant": _make_module("homeassistant"),
+        "homeassistant.components": _make_module("homeassistant.components"),
+        "homeassistant.components.media_player": _make_module(
+            "homeassistant.components.media_player",
+            MediaPlayerDeviceClass=FakeMediaPlayerDeviceClass,
+            MediaPlayerEntity=FakeMediaPlayerEntity,
+            MediaPlayerEntityFeature=FakeMediaPlayerEntityFeature,
+            MediaPlayerState=FakeMediaPlayerState,
+            MediaType=FakeMediaType,
+        ),
+        "homeassistant.config_entries": _make_module(
+            "homeassistant.config_entries",
+            ConfigEntry=object,
+        ),
+        "homeassistant.core": _make_module("homeassistant.core", HomeAssistant=object),
+        "homeassistant.helpers": _make_module("homeassistant.helpers"),
+        "homeassistant.helpers.device_registry": _make_module(
+            "homeassistant.helpers.device_registry",
+            DeviceInfo=dict,
+        ),
+        "homeassistant.helpers.entity_platform": _make_module(
+            "homeassistant.helpers.entity_platform",
+            AddEntitiesCallback=object,
+        ),
+        "homeassistant.helpers.update_coordinator": _make_module(
+            "homeassistant.helpers.update_coordinator",
+            CoordinatorEntity=FakeCoordinatorEntity,
+            DataUpdateCoordinator=FakeDataUpdateCoordinator,
+        ),
+    }
+
+    for mod_name in target_modules:
+        monkeypatch.delitem(sys.modules, mod_name, raising=False)
+    for mod_name, mod in fake_modules.items():
+        monkeypatch.setitem(sys.modules, mod_name, mod)
+
+    ssl_ctx, cert_fp = tls_cert_and_fp
+    server = MockBridgeServer(ssl_ctx, cert_fp, v1_vectors)
+    await server.start()
+
+    # Local plain-HTTP server for remote artwork URL fallback testing
+    remote_payload: dict[str, bytes] = {}
+
+    async def handle_remote(_req: web.Request) -> web.Response:
+        return web.Response(body=remote_payload["bytes"], content_type="image/jpeg")
+
+    remote_app = web.Application()
+    remote_app.router.add_get("/thumb.jpg", handle_remote)
+    remote_runner = web.AppRunner(remote_app)
+    await remote_runner.setup()
+    remote_site = web.TCPSite(remote_runner, "127.0.0.1", 0)
+    await remote_site.start()
+    assert remote_site._server is not None
+    remote_port = remote_site._server.sockets[0].getsockname()[1]
+    remote_url = f"http://127.0.0.1:{remote_port}/thumb.jpg"
+
+    class FakeHass:
+        async def async_add_executor_job(self, fn: Any, *args: Any) -> Any:
+            return fn(*args)
+
+    coord_mod = importlib.import_module(target_modules[0])
+    mp_mod = importlib.import_module(target_modules[2])
+    entry = types.SimpleNamespace(
+        entry_id="entry-1",
+        data={
+            CONF_HOST: server.host,
+            CONF_PORT: server.port,
+            CONF_TOKEN: VALID_TOKEN,
+            CONF_CERT_FP: cert_fp,
+            CONF_DEVICE_ID: "dev-race-test",
+            CONF_MODEL: "TCL 55C6K",
+        },
+        options={},
+    )
+    coord = coord_mod.BridgeCoordinator(FakeHass(), entry)
+    entity = mp_mod.BridgeMediaPlayer(coord)
+    coord._entity = entity
+
+    try:
+        # 1) Playback starts immediately with NO artwork yet.
+        jpg1 = _make_jpeg_bytes(40 * 1024, include_internal_eoi=True)
+        h1 = compute_artwork_hash(jpg1)
+        await coord._handle_state(
+            StateSnapshot(
+                screen_on=True,
+                media=MediaSnapshot(state="playing", title="Video 1"),
+            )
+        )
+        assert entity.state == FakeMediaPlayerState.PLAYING
+        assert entity.media_title == "Video 1"
+        assert entity.entity_picture is None
+        assert await entity.async_get_media_image() == (None, None)
+
+        # 2) Artwork metadata arrives; server streams chunk 1 then blocks on gate.
+        gate1 = asyncio.Event()
+        sent1 = asyncio.Event()
+        server.artwork_bytes = jpg1
+        server.artwork_chunk_size = 8192
+        server.artwork_first_chunk_sent = sent1
+        server.artwork_chunk_gate = gate1
+
+        await coord._handle_state(
+            StateSnapshot(
+                screen_on=True,
+                media=MediaSnapshot(
+                    state="playing",
+                    title="Video 1",
+                    artwork_hash=h1,
+                    artwork_size=len(jpg1),
+                    artwork_mime="image/jpeg",
+                ),
+            )
+        )
+        await asyncio.wait_for(sent1.wait(), timeout=3.0)
+        # While artwork is mid-stream, entity_picture MUST stay unset and serve (None, None).
+        assert entity.entity_picture is None
+        assert await entity.async_get_media_image() == (None, None)
+
+        # Release remaining chunks; artwork validates and publishes atomically ONCE.
+        gate1.set()
+        assert coord._artwork_task is not None
+        await asyncio.wait_for(coord._artwork_task, timeout=3.0)
+        assert entity.media_image_hash == h1
+        assert entity.entity_picture is not None and entity.entity_picture.endswith(f"cache={h1}")
+        assert await entity.async_get_media_image() == (jpg1, "image/jpeg")
+        assert published_pictures == [None, entity.entity_picture]
+
+        # 3) Truncated artwork (68 bytes short) is rejected, never cached, never published.
+        jpg2_full = _make_jpeg_bytes(24 * 1024)
+        jpg2_trunc = jpg2_full[:-68]
+        h2 = compute_artwork_hash(jpg2_full)
+        server.artwork_bytes = jpg2_trunc
+        server.artwork_chunk_size = None
+        server.artwork_chunk_gate = None
+        server.artwork_first_chunk_sent = None
+        await coord._handle_state(
+            StateSnapshot(
+                screen_on=True,
+                media=MediaSnapshot(
+                    state="playing",
+                    title="Video 2",
+                    artwork_hash=h2,
+                    artwork_size=len(jpg2_full),
+                    artwork_mime="image/jpeg",
+                ),
+            )
+        )
+        assert coord._artwork_task is not None
+        await asyncio.wait_for(coord._artwork_task, timeout=3.0)
+        assert entity.media_image_hash is None
+        assert entity.entity_picture is None
+        assert await entity.async_get_media_image() == (None, None)
+
+        # 4) Superseding track switch: A is gated, B arrives before A finishes -> only B publishes.
+        jpg_a = _make_jpeg_bytes(20 * 1024)
+        jpg_b = _make_jpeg_bytes(28 * 1024)
+        ha = compute_artwork_hash(jpg_a)
+        hb = compute_artwork_hash(jpg_b)
+        gate_a = asyncio.Event()
+        sent_a = asyncio.Event()
+        server.artwork_bytes = jpg_a
+        server.artwork_chunk_size = 4096
+        server.artwork_first_chunk_sent = sent_a
+        server.artwork_chunk_gate = gate_a
+
+        await coord._handle_state(
+            StateSnapshot(
+                screen_on=True,
+                media=MediaSnapshot(
+                    state="playing",
+                    title="Video A",
+                    artwork_hash=ha,
+                    artwork_size=len(jpg_a),
+                    artwork_mime="image/jpeg",
+                ),
+            )
+        )
+        await asyncio.wait_for(sent_a.wait(), timeout=3.0)
+
+        # Switch to B before A finishes.
+        server.artwork_bytes = jpg_b
+        server.artwork_chunk_size = None
+        server.artwork_chunk_gate = None
+        server.artwork_first_chunk_sent = None
+        await coord._handle_state(
+            StateSnapshot(
+                screen_on=True,
+                media=MediaSnapshot(
+                    state="playing",
+                    title="Video B",
+                    artwork_hash=hb,
+                    artwork_size=len(jpg_b),
+                    artwork_mime="image/jpeg",
+                ),
+            )
+        )
+        gate_a.set()
+        assert coord._artwork_task is not None
+        await asyncio.wait_for(coord._artwork_task, timeout=3.0)
+        assert entity.media_image_hash == hb
+        assert await entity.async_get_media_image() == (jpg_b, "image/jpeg")
+
+        # 5) Truncated remote artwork_url falls back to valid local TV artwork.
+        jpg_local = _make_jpeg_bytes(18 * 1024)
+        h_local = compute_artwork_hash(jpg_local)
+        remote_payload["bytes"] = jpg_local[:-68]
+        server.artwork_bytes = jpg_local
+        await coord._handle_state(
+            StateSnapshot(
+                screen_on=True,
+                media=MediaSnapshot(
+                    state="playing",
+                    title="Video Remote Fallback",
+                    artwork_url=remote_url,
+                    artwork_hash=h_local,
+                    artwork_size=len(jpg_local),
+                    artwork_mime="image/jpeg",
+                ),
+            )
+        )
+        assert coord._artwork_task is not None
+        await asyncio.wait_for(coord._artwork_task, timeout=3.0)
+        assert entity.media_image_url is None
+        assert entity.media_image_hash == h_local
+        assert await entity.async_get_media_image() == (jpg_local, "image/jpeg")
+
+        # 6) Same final bytes across a new track keep media_image_hash identical.
+        await coord._handle_state(
+            StateSnapshot(
+                screen_on=True,
+                media=MediaSnapshot(
+                    state="playing",
+                    title="Video Same Art",
+                    artwork_hash=h_local,
+                    artwork_size=len(jpg_local),
+                    artwork_mime="image/jpeg",
+                ),
+            )
+        )
+        assert coord._artwork_task is not None
+        await asyncio.wait_for(coord._artwork_task, timeout=3.0)
+        assert entity.media_image_hash == h_local
+    finally:
+        await coord.async_shutdown()
+        await remote_runner.cleanup()
+        await server.stop()
         for mod_name in target_modules:
             sys.modules.pop(mod_name, None)

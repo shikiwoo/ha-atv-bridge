@@ -156,5 +156,32 @@ class BridgeStateStoreTest {
         // Can clear back to null while active
         store.updateMediaArtworkHash(null)
         assertNull(store.currentState().media.artworkHash)
+        assertNull(store.currentState().media.artworkSize)
+        assertNull(store.currentState().media.artworkMime)
+    }
+
+    @Test
+    fun `updateMediaArtwork updates hash size and mime atomically and clears all on null`() {
+        val store = BridgeStateStore()
+        store.updateMedia(
+            MediaSnapshot(state = MediaState.PLAYING, title = "Atomic Video"),
+            activeSessionCount = 1,
+        )
+
+        store.updateMediaArtwork(
+            artworkHash = "0123456789abcdef",
+            artworkSize = 60218,
+            artworkMime = "image/jpeg",
+        )
+        val populated = store.currentState().media
+        assertEquals("0123456789abcdef", populated.artworkHash)
+        assertEquals(60218, populated.artworkSize)
+        assertEquals("image/jpeg", populated.artworkMime)
+
+        store.updateMediaArtwork(artworkHash = null, artworkSize = 123, artworkMime = "image/png")
+        val cleared = store.currentState().media
+        assertNull(cleared.artworkHash)
+        assertNull(cleared.artworkSize)
+        assertNull(cleared.artworkMime)
     }
 }

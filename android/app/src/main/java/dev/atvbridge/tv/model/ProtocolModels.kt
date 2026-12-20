@@ -182,6 +182,8 @@ data class MediaSnapshot(
     @SerialName("supported_actions") val supportedActions: List<String> = emptyList(),
     @SerialName("artwork_url") val artworkUrl: String? = null,
     @SerialName("artwork_hash") val artworkHash: String? = null,
+    @SerialName("artwork_size") val artworkSize: Int? = null,
+    @SerialName("artwork_mime") val artworkMime: String? = null,
 ) {
     companion object {
         val IDLE = MediaSnapshot()

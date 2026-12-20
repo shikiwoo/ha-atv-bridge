@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import copy
 import logging
 import ssl
+import sys
 import time
+import types
 from typing import Any
 
 import pytest
@@ -21,8 +24,11 @@ from custom_components.ha_atv_bridge.client import (
     BridgeWsClient,
     async_fetch_artwork,
     async_fetch_info,
+    async_fetch_remote_artwork,
     async_pair,
+    compute_artwork_hash,
     is_valid_image_bytes,
+    verify_image_with_pillow,
 )
 from custom_components.ha_atv_bridge.const import WS_CLOSE_TOKEN_REVOKED
 from custom_components.ha_atv_bridge.models import (
@@ -62,6 +68,12 @@ class MockBridgeServer:
         self.artwork_bytes: bytes | None = None
         self.artwork_content_type: str = "image/jpeg"
         self.artwork_chunk_size: int | None = None
+        self.artwork_chunk_gate: asyncio.Event | None = None
+        self.artwork_first_chunk_sent: asyncio.Event | None = None
+        self.artwork_seen_hashes: list[str | None] = []
+        self.artwork_force_content_length: int | None = None
+        self.remote_artwork_bytes: bytes | None = None
+        self.remote_artwork_content_type: str = "image/jpeg"
 
         self._runner: web.AppRunner | None = None
         self.host = "127.0.0.1"
@@ -73,6 +85,7 @@ class MockBridgeServer:
         app.router.add_post("/api/v1/pair", self._handle_pair)
         app.router.add_get("/api/v1/ws", self._handle_ws)
         app.router.add_get("/api/v1/artwork", self._handle_artwork)
+        app.router.add_get("/remote/art.jpg", self._handle_remote_artwork)
 
         self._runner = web.AppRunner(app)
         await self._runner.setup()
@@ -119,22 +132,45 @@ class MockBridgeServer:
                 {"error": "no_artwork", "message": "No active media artwork available"},
                 status=404,
             )
-        if self.artwork_chunk_size is not None:
-            resp = web.StreamResponse(
-                status=200,
-                headers={"Content-Type": self.artwork_content_type},
+        req_hash = request.query.get("hash")
+        self.artwork_seen_hashes.append(req_hash)
+        if req_hash and req_hash != compute_artwork_hash(self.artwork_bytes):
+            return web.json_response(
+                {"error": "artwork_hash_mismatch", "message": "Requested hash not active"},
+                status=404,
             )
+        if self.artwork_chunk_size is not None:
+            headers = {"Content-Type": self.artwork_content_type}
+            if self.artwork_force_content_length is not None:
+                headers["Content-Length"] = str(self.artwork_force_content_length)
+            resp = web.StreamResponse(status=200, headers=headers)
             await resp.prepare(request)
             data = self.artwork_bytes
             step = self.artwork_chunk_size
+            first = True
             for offset in range(0, len(data), step):
                 await resp.write(data[offset : offset + step])
+                await resp.drain()
+                if first and self.artwork_chunk_gate is not None:
+                    first = False
+                    if self.artwork_first_chunk_sent is not None:
+                        self.artwork_first_chunk_sent.set()
+                    await self.artwork_chunk_gate.wait()
                 await asyncio.sleep(0)
             await resp.write_eof()
             return resp
         return web.Response(
             body=self.artwork_bytes,
             content_type=self.artwork_content_type,
+            status=200,
+        )
+
+    async def _handle_remote_artwork(self, request: web.Request) -> web.Response:
+        if self.remote_artwork_bytes is None:
+            return web.Response(status=404)
+        return web.Response(
+            body=self.remote_artwork_bytes,
+            content_type=self.remote_artwork_content_type,
             status=200,
         )
 
@@ -716,17 +752,45 @@ async def test_fetch_artwork_404_401_and_cert_mismatch(
     ) == (None, None)
 
 
+_BASE_1X1_JPEG = base64.b64decode(
+    "/9j/4AAQSkZJRgABAgAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRof"
+    "Hh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwh"
+    "MjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAAR"
+    "CAABAAEDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAA"
+    "AgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkK"
+    "FhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWG"
+    "h4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl"
+    "5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREA"
+    "AgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYk"
+    "NOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOE"
+    "hYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk"
+    "5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDFooor7w+LP//Z"
+)
+
+
 def _make_jpeg_bytes(payload_size: int, *, include_internal_eoi: bool = False) -> bytes:
-    header = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00"
-    marker = b"\xff\xd9" if include_internal_eoi else b""
-    filler_len = max(0, payload_size - len(header) - len(marker) - 2)
-    return (
-        header
-        + marker
-        + (b"\xab\xcd" * (filler_len // 2))
-        + b"\x00" * (filler_len % 2)
-        + b"\xff\xd9"
-    )
+    """Build a genuine Pillow-decodable baseline JPEG of roughly payload_size bytes."""
+    sos_idx = _BASE_1X1_JPEG.index(b"\xff\xda")
+    head = _BASE_1X1_JPEG[:sos_idx]
+    tail = _BASE_1X1_JPEG[sos_idx:]
+    comment_budget = max(0, payload_size - len(_BASE_1X1_JPEG))
+    if comment_budget == 0:
+        return _BASE_1X1_JPEG
+    segments = bytearray()
+    first = True
+    while comment_budget > 0:
+        seg_overhead = 4
+        data_len = min(65533, max(0, comment_budget - seg_overhead))
+        if first and include_internal_eoi and data_len >= 2:
+            com_data = b"\xff\xd9" + b"\x2a" * (data_len - 2)
+            first = False
+        else:
+            com_data = b"\x2a" * data_len
+        segments.extend(b"\xff\xfe" + (len(com_data) + 2).to_bytes(2, "big") + com_data)
+        comment_budget -= len(com_data) + seg_overhead
+        if comment_budget < seg_overhead:
+            break
+    return head + bytes(segments) + tail
 
 
 def _make_png_bytes(payload_size: int = 128) -> bytes:
@@ -857,3 +921,122 @@ def test_is_valid_image_bytes_formats() -> None:
     assert is_valid_image_bytes(b"<html>error</html>", "text/html") is False
     assert is_valid_image_bytes(b"unknownbytes", "application/octet-stream") is False
     assert is_valid_image_bytes(b"svgdata", "image/svg+xml") is True
+    assert is_valid_image_bytes(jpeg, "image/pjpeg") is True
+    assert is_valid_image_bytes(jpeg, "image/x-jpeg") is True
+    assert is_valid_image_bytes(jpeg, "image/jpeg", expected_size=len(jpeg)) is True
+    assert is_valid_image_bytes(jpeg, "image/jpeg", expected_size=len(jpeg) + 1) is False
+    h = compute_artwork_hash(jpeg)
+    assert is_valid_image_bytes(jpeg, "image/jpeg", expected_hash=h) is True
+    assert is_valid_image_bytes(jpeg, "image/jpeg", expected_hash="0" * 16) is False
+
+
+async def test_fetch_artwork_validates_hash_size_mime_and_content_length(
+    mock_bridge: MockBridgeServer,
+) -> None:
+    full_jpeg = _make_jpeg_bytes(20000, include_internal_eoi=True)
+    expected_hash = compute_artwork_hash(full_jpeg)
+    mock_bridge.artwork_bytes = full_jpeg
+    mock_bridge.artwork_content_type = "image/jpeg"
+    mock_bridge.artwork_chunk_size = None
+
+    # Exact match passes and sends ?hash= query param.
+    data, ct = await async_fetch_artwork(
+        mock_bridge.host,
+        mock_bridge.port,
+        token=VALID_TOKEN,
+        cert_fp=mock_bridge.cert_fp,
+        expected_hash=expected_hash,
+        expected_size=len(full_jpeg),
+        expected_mime="image/jpeg",
+    )
+    assert data == full_jpeg
+    assert ct == "image/jpeg"
+    assert mock_bridge.artwork_seen_hashes[-1] == expected_hash
+
+    # Wrong hash returns 404 -> (None, None)
+    assert await async_fetch_artwork(
+        mock_bridge.host,
+        mock_bridge.port,
+        token=VALID_TOKEN,
+        cert_fp=mock_bridge.cert_fp,
+        expected_hash="deadbeefdeadbeef",
+    ) == (None, None)
+
+    # Wrong expected_size -> (None, None)
+    assert await async_fetch_artwork(
+        mock_bridge.host,
+        mock_bridge.port,
+        token=VALID_TOKEN,
+        cert_fp=mock_bridge.cert_fp,
+        expected_hash=expected_hash,
+        expected_size=len(full_jpeg) + 68,
+    ) == (None, None)
+
+    # Wrong expected_mime -> (None, None)
+    assert await async_fetch_artwork(
+        mock_bridge.host,
+        mock_bridge.port,
+        token=VALID_TOKEN,
+        cert_fp=mock_bridge.cert_fp,
+        expected_hash=expected_hash,
+        expected_mime="image/png",
+    ) == (None, None)
+
+    # Content-Length mismatch (advertises 68 bytes more than body actually delivered)
+    mock_bridge.artwork_chunk_size = 8192
+    mock_bridge.artwork_force_content_length = len(full_jpeg) + 68
+    try:
+        assert await async_fetch_artwork(
+            mock_bridge.host,
+            mock_bridge.port,
+            token=VALID_TOKEN,
+            cert_fp=mock_bridge.cert_fp,
+        ) == (None, None)
+    finally:
+        mock_bridge.artwork_force_content_length = None
+        mock_bridge.artwork_chunk_size = None
+
+
+async def test_fetch_remote_artwork_and_pillow_verification(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    full_jpeg = _make_jpeg_bytes(4096)
+    truncated_68 = full_jpeg[:-68]
+    served: dict[str, bytes] = {"body": full_jpeg}
+
+    async def handle(request: web.Request) -> web.Response:
+        return web.Response(body=served["body"], content_type="image/jpeg")
+
+    app = web.Application()
+    app.router.add_get("/art.jpg", handle)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    assert site._server is not None
+    port = site._server.sockets[0].getsockname()[1]
+    url = f"http://127.0.0.1:{port}/art.jpg"
+    try:
+        assert await async_fetch_remote_artwork(url) == (full_jpeg, "image/jpeg")
+        served["body"] = truncated_68
+        assert await async_fetch_remote_artwork(url) == (None, None)
+    finally:
+        await runner.cleanup()
+
+    # Verify Pillow rejection path (works both with real Pillow in CI and stub locally)
+    class FakeImage:
+        def __enter__(self) -> FakeImage:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def load(self) -> None:
+            raise OSError("image file is truncated (68 bytes not processed)")
+
+    fake_image_mod = types.SimpleNamespace(open=lambda _buf: FakeImage())
+    fake_pil_mod = types.ModuleType("PIL")
+    fake_pil_mod.Image = fake_image_mod  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "PIL", fake_pil_mod)
+    monkeypatch.setitem(sys.modules, "PIL.Image", fake_image_mod)
+    assert verify_image_with_pillow(full_jpeg) is False

@@ -20,12 +20,11 @@ import dev.atvbridge.tv.model.ListenerHealth
 import dev.atvbridge.tv.model.MediaSnapshot
 import dev.atvbridge.tv.model.MediaState
 import dev.atvbridge.tv.model.UsageStatsHealth
+import dev.atvbridge.tv.state.ArtworkPublishPipeline
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.launch
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -47,23 +46,8 @@ class MediaNotificationListener : NotificationListenerService() {
     private lateinit var componentName: ComponentName
 
     private val listenerScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val artworkGeneration = AtomicLong(0L)
     private val metadataRevision = AtomicLong(0L)
-
-    @Volatile
-    private var artworkJob: Job? = null
-
-    @Volatile
-    private var lastArtworkSourceKey: String? = null
-
-    @Volatile
-    private var lastArtworkIdentity: String? = null
-
-    @Volatile
-    private var lastArtworkHash: String? = null
-
-    @Volatile
-    private var pendingArtworkSourceKey: String? = null
+    private lateinit var artworkPipeline: ArtworkPublishPipeline
 
     @Volatile
     private var lastPrimarySessionToken: MediaSession.Token? = null
@@ -80,6 +64,23 @@ class MediaNotificationListener : NotificationListenerService() {
         super.onCreate()
         componentName = ComponentName(this, MediaNotificationListener::class.java)
         mediaSessionManager = getSystemService(MediaSessionManager::class.java)
+        artworkPipeline = ArtworkPublishPipeline(
+            artworkStore = bridgeApp.artworkStore,
+            stateStore = bridgeApp.stateStore,
+            scope = listenerScope,
+            onPublished = { entry ->
+                Log.d(
+                    TAG,
+                    "Published artwork hash=${entry.hash} bytes=${entry.bytes.size} mime=${entry.contentType} tail=${ArtworkValidator.tailHex(entry.bytes)}",
+                )
+            },
+            onRejected = { rejected ->
+                Log.w(
+                    TAG,
+                    "Rejected invalid encoded artwork (bytes=${rejected.size}, tail=${ArtworkValidator.tailHex(rejected)})",
+                )
+            },
+        )
     }
 
     override fun onListenerConnected() {
@@ -133,7 +134,7 @@ class MediaNotificationListener : NotificationListenerService() {
             currentMedia.appId == sbn.packageName &&
             currentMedia.artworkUrl == null &&
             currentMedia.artworkHash == null &&
-            pendingArtworkSourceKey == null
+            !artworkPipeline.hasPendingWork()
         ) {
             publishPrimarySession()
         }
@@ -147,15 +148,12 @@ class MediaNotificationListener : NotificationListenerService() {
     }
 
     private fun clearArtworkState() {
-        artworkGeneration.incrementAndGet()
-        artworkJob?.cancel()
-        artworkJob = null
-        lastArtworkSourceKey = null
-        lastArtworkIdentity = null
-        lastArtworkHash = null
-        pendingArtworkSourceKey = null
         lastPrimarySessionToken = null
-        bridgeApp.artworkStore.clear()
+        if (::artworkPipeline.isInitialized) {
+            artworkPipeline.clear()
+        } else {
+            bridgeApp.artworkStore.clear()
+        }
     }
 
     private fun cleanupListeners() {
@@ -285,7 +283,7 @@ class MediaNotificationListener : NotificationListenerService() {
             ?: metadata?.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST)
         val album = metadata?.getString(MediaMetadata.METADATA_KEY_ALBUM)
 
-        val (artworkUrl, artworkHash) = resolveArtwork(
+        val artwork = resolveArtwork(
             controller = controller,
             metadata = metadata,
             packageName = packageName,
@@ -309,10 +307,19 @@ class MediaNotificationListener : NotificationListenerService() {
             positionTs = positionTs,
             playbackSpeed = speed,
             supportedActions = mapSupportedActions(playbackState?.actions ?: 0L),
-            artworkUrl = artworkUrl,
-            artworkHash = artworkHash,
+            artworkUrl = artwork.url,
+            artworkHash = artwork.hash,
+            artworkSize = artwork.size,
+            artworkMime = artwork.mime,
         )
     }
+
+    private data class ResolvedArtwork(
+        val url: String? = null,
+        val hash: String? = null,
+        val size: Int? = null,
+        val mime: String? = null,
+    )
 
     private fun resolveArtwork(
         controller: MediaController,
@@ -322,10 +329,10 @@ class MediaNotificationListener : NotificationListenerService() {
         title: String?,
         artist: String?,
         duration: Long?,
-    ): Pair<String?, String?> {
+    ): ResolvedArtwork {
         if (stateStr !in ACTIVE_MEDIA_STATES) {
             clearArtworkState()
-            return null to null
+            return ResolvedArtwork()
         }
 
         val uriCandidates = listOfNotNull(
@@ -378,19 +385,7 @@ class MediaNotificationListener : NotificationListenerService() {
 
         if (sourceKey == null) {
             clearArtworkState()
-            return finalArtworkUrl to null
-        }
-
-        val cachedHash = lastArtworkHash
-        val sameIdentity = baseIdentity == lastArtworkIdentity &&
-            cachedHash != null &&
-            bridgeApp.artworkStore.current()?.hash == cachedHash
-        if (sourceKey == lastArtworkSourceKey && sameIdentity) {
-            return finalArtworkUrl to cachedHash
-        }
-
-        if (sourceKey == pendingArtworkSourceKey && artworkJob?.isActive == true) {
-            return finalArtworkUrl to (if (sameIdentity) cachedHash else null)
+            return ResolvedArtwork(url = finalArtworkUrl)
         }
 
         val bitmapCopy = when {
@@ -404,60 +399,36 @@ class MediaNotificationListener : NotificationListenerService() {
 
         if (bitmapCopy == null && localContentUri == null) {
             clearArtworkState()
-            return finalArtworkUrl to null
+            return ResolvedArtwork(url = finalArtworkUrl)
         }
 
-        if (!sameIdentity) {
-            bridgeApp.artworkStore.clear()
-            lastArtworkSourceKey = null
-            lastArtworkIdentity = null
-            lastArtworkHash = null
-        }
-        pendingArtworkSourceKey = sourceKey
-        val gen = artworkGeneration.incrementAndGet()
-        artworkJob?.cancel()
-        artworkJob = listenerScope.launch {
-            val jpegBytes = try {
+        val ready = artworkPipeline.resolveOrSchedule(
+            sourceKey = sourceKey,
+            identity = baseIdentity,
+            contentType = "image/jpeg",
+        ) {
+            try {
                 if (bitmapCopy != null) {
                     ArtworkExtractor.encodeBitmapToJpeg(bitmapCopy)
                 } else {
-                    ArtworkExtractor.loadContentUriAsJpeg(this@MediaNotificationListener, localContentUri!!)
+                    ArtworkExtractor.loadContentUriAsJpeg(
+                        this@MediaNotificationListener,
+                        localContentUri!!,
+                    )
                 }
             } finally {
                 if (bitmapCopy != null && !bitmapCopy.isRecycled) {
                     bitmapCopy.recycle()
                 }
             }
-
-            if (artworkGeneration.get() != gen) {
-                return@launch
-            }
-
-            if (jpegBytes != null) {
-                val entry = bridgeApp.artworkStore.update(jpegBytes, "image/jpeg")
-                if (entry != null) {
-                    Log.d(
-                        TAG,
-                        "Cached artwork hash=${entry.hash} bytes=${entry.bytes.size} tail=${ArtworkValidator.tailHex(entry.bytes)}",
-                    )
-                    lastArtworkSourceKey = sourceKey
-                    lastArtworkIdentity = baseIdentity
-                    lastArtworkHash = entry.hash
-                    pendingArtworkSourceKey = null
-                    bridgeApp.stateStore.updateMediaArtworkHash(entry.hash)
-                } else {
-                    Log.w(
-                        TAG,
-                        "Rejected invalid encoded artwork (bytes=${jpegBytes.size}, tail=${ArtworkValidator.tailHex(jpegBytes)})",
-                    )
-                    pendingArtworkSourceKey = null
-                }
-            } else {
-                pendingArtworkSourceKey = null
-            }
         }
 
-        return finalArtworkUrl to (if (sameIdentity) cachedHash else null)
+        return ResolvedArtwork(
+            url = finalArtworkUrl,
+            hash = ready?.hash,
+            size = ready?.bytes?.size,
+            mime = ready?.contentType,
+        )
     }
 
     private fun extractMetadataBitmap(metadata: MediaMetadata?): Bitmap? {
