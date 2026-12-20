@@ -17,6 +17,7 @@ from custom_components.ha_atv_bridge.client import (
     BridgeRateLimitError,
     BridgeTlsHandshakeError,
     BridgeWsClient,
+    async_fetch_artwork,
     async_fetch_info,
     async_pair,
 )
@@ -55,6 +56,8 @@ class MockBridgeServer:
         self.seen_commands: list[dict[str, Any]] = []
         self.push_state_on_connect: dict[str, Any] | None = None
         self.push_health_on_connect: dict[str, Any] | None = None
+        self.artwork_bytes: bytes | None = None
+        self.artwork_content_type: str = "image/jpeg"
 
         self._runner: web.AppRunner | None = None
         self.host = "127.0.0.1"
@@ -65,6 +68,7 @@ class MockBridgeServer:
         app.router.add_get("/api/v1/info", self._handle_info)
         app.router.add_post("/api/v1/pair", self._handle_pair)
         app.router.add_get("/api/v1/ws", self._handle_ws)
+        app.router.add_get("/api/v1/artwork", self._handle_artwork)
 
         self._runner = web.AppRunner(app)
         await self._runner.setup()
@@ -100,6 +104,22 @@ class MockBridgeServer:
         payload["token"] = VALID_TOKEN
         payload["cert_fp"] = self.cert_fp
         return web.json_response(payload)
+
+    async def _handle_artwork(self, request: web.Request) -> web.Response:
+        auth_header = request.headers.get("Authorization")
+        self.seen_auth_headers.append(auth_header)
+        if auth_header != f"Bearer {VALID_TOKEN}":
+            return web.json_response({"error": "unauthorized"}, status=401)
+        if self.artwork_bytes is None:
+            return web.json_response(
+                {"error": "no_artwork", "message": "No active media artwork available"},
+                status=404,
+            )
+        return web.Response(
+            body=self.artwork_bytes,
+            content_type=self.artwork_content_type,
+            status=200,
+        )
 
     async def _handle_ws(self, request: web.Request) -> web.StreamResponse:
         auth_header = request.headers.get("Authorization")
@@ -610,3 +630,70 @@ async def test_pair_tls_handshake_failure_raises_tls_handshake_error() -> None:
     finally:
         server.close()
         await server.wait_closed()
+
+
+async def test_fetch_artwork_happy_path_and_ws_client(
+    mock_bridge: MockBridgeServer,
+) -> None:
+    sample_jpeg = b"\xff\xd8\xff\xe0MOCKJPEG\xff\xd9"
+    mock_bridge.artwork_bytes = sample_jpeg
+    mock_bridge.artwork_content_type = "image/jpeg"
+
+    data, content_type = await async_fetch_artwork(
+        mock_bridge.host,
+        mock_bridge.port,
+        token=VALID_TOKEN,
+        cert_fp=mock_bridge.cert_fp,
+    )
+    assert data == sample_jpeg
+    assert content_type == "image/jpeg"
+
+    client = BridgeWsClient(
+        host=mock_bridge.host,
+        port=mock_bridge.port,
+        token=VALID_TOKEN,
+        cert_fp=mock_bridge.cert_fp,
+        on_hello=lambda _: None,
+        on_state=lambda _: None,
+        on_health=lambda _: None,
+        on_disconnect=lambda _: None,
+        on_auth_error=lambda _: None,
+    )
+    try:
+        ws_data, ws_ct = await client.async_fetch_artwork()
+        assert ws_data == sample_jpeg
+        assert ws_ct == "image/jpeg"
+    finally:
+        await client.async_stop()
+
+
+async def test_fetch_artwork_404_401_and_cert_mismatch(
+    mock_bridge: MockBridgeServer,
+    alt_tls_cert_and_fp: tuple[ssl.SSLContext, str],
+) -> None:
+    # 404 when no artwork cached
+    mock_bridge.artwork_bytes = None
+    assert await async_fetch_artwork(
+        mock_bridge.host,
+        mock_bridge.port,
+        token=VALID_TOKEN,
+        cert_fp=mock_bridge.cert_fp,
+    ) == (None, None)
+
+    # 401 with invalid bearer token
+    mock_bridge.artwork_bytes = b"\xff\xd8\xff\xd9"
+    assert await async_fetch_artwork(
+        mock_bridge.host,
+        mock_bridge.port,
+        token="wrong-token",
+        cert_fp=mock_bridge.cert_fp,
+    ) == (None, None)
+
+    # Cert fingerprint mismatch fails gracefully to (None, None)
+    _, wrong_fp = alt_tls_cert_and_fp
+    assert await async_fetch_artwork(
+        mock_bridge.host,
+        mock_bridge.port,
+        token=VALID_TOKEN,
+        cert_fp=wrong_fp,
+    ) == (None, None)

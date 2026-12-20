@@ -28,6 +28,7 @@ object BridgeConstants {
         "audio_monitor",
         "power_monitor",
         "transport_controls",
+        "media_artwork",
     )
 
     const val HEALTH_HEARTBEAT_INTERVAL_MS = 60_000L

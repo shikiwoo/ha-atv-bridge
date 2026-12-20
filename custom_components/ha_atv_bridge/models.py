@@ -57,6 +57,8 @@ class MediaSnapshot:
     position_ts: int | None = None
     playback_speed: float = 0.0
     supported_actions: list[str] = field(default_factory=list)
+    artwork_url: str | None = None
+    artwork_hash: str | None = None
 
 
 @dataclass(slots=True)
@@ -199,6 +201,8 @@ def parse_media_snapshot(data: dict[str, Any] | None) -> MediaSnapshot:
         position_ts=_opt_int(data.get("position_ts")),
         playback_speed=float(data.get("playback_speed", 0.0)),
         supported_actions=[str(a) for a in raw_actions],
+        artwork_url=_opt_str(data.get("artwork_url")),
+        artwork_hash=_opt_str(data.get("artwork_hash")),
     )
 
 

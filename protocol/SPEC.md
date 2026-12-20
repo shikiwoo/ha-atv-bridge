@@ -133,6 +133,19 @@ on the TV).
 - If missing, invalid, or revoked: HTTP **`401 Unauthorized`** before upgrade.
 - If a paired client token is revoked while connected: TV closes the WebSocket with code **`4001`** (`"token_revoked"`).
 
+### 3.4 `GET /api/v1/artwork` (Authenticated Binary Image)
+
+Serves the locally cached artwork image (e.g., extracted from `MediaMetadata` `Bitmap`, `content://` URI, or notification large icon) for the active media session.
+
+- **Required Header:** `Authorization: Bearer <token>` (never pass tokens in query parameters).
+- **Response `200 OK`:** raw image bytes (typically `image/jpeg`), with:
+  - `Content-Type: image/jpeg` (or matching image MIME type)
+  - `ETag: "<artwork_hash>"`
+  - `Cache-Control: private, max-age=60`
+- **Error Responses:**
+  - `401 Unauthorized`: missing, invalid, or revoked bearer token (`{"error": "unauthorized", "message": "..."}`).
+  - `404 Not Found`: no local artwork currently cached (`{"error": "no_artwork", "message": "No active media artwork available"}`).
+
 ---
 
 ## 4. WebSocket JSON Envelope & Message Types
@@ -182,7 +195,7 @@ Sent immediately after WebSocket upgrade completes.
   "device_id": "c8f1a2b3-4d5e-6f70-8192-a3b4c5d6e7f8",
   "model": "TCL 55C6K",
   "android_sdk": 34,
-  "capabilities": ["media_session", "audio_monitor", "power_monitor", "transport_controls"],
+  "capabilities": ["media_session", "audio_monitor", "power_monitor", "transport_controls", "media_artwork"],
   "state": { /* StateUpdatePayload */ },
   "health": { /* HealthUpdatePayload */ }
 }
@@ -209,12 +222,16 @@ Sent whenever power, audio, foreground app, or media state changes (deduplicated
     "position_ms": 42000,
     "position_ts": 1766216341000,
     "playback_speed": 1.0,
-    "supported_actions": ["play", "pause", "stop", "next", "previous"]
+    "supported_actions": ["play", "pause", "stop", "next", "previous"],
+    "artwork_url": "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg",
+    "artwork_hash": "0123456789abcdef"
   }
 }
 ```
 - When no active media session exists, `media` is still present with `state: "idle"`, nullable strings/numbers as `null`, `playback_speed: 0.0`, and `supported_actions: []`.
 - `supported_actions` lists only transport actions supported by the active `MediaController`.
+- `artwork_url` is an optional external `http://` or `https://` URL (never `content://`, `file://`, or loopback URLs).
+- `artwork_hash` is an optional 16-character lowercase hex SHA-256 digest of the locally cached image served at `GET /api/v1/artwork`.
 
 #### `health_update` (`HealthUpdatePayload`)
 Sent on connect (inside `hello`), on any subsystem transition, and as a periodic heartbeat (every 60s).

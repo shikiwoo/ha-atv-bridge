@@ -19,6 +19,7 @@ import dev.atvbridge.tv.security.PairAttemptResult
 import dev.atvbridge.tv.security.PairingManager
 import dev.atvbridge.tv.security.TlsCertManager
 import dev.atvbridge.tv.state.BridgeStateStore
+import dev.atvbridge.tv.state.MediaArtworkStore
 import dev.atvbridge.tv.state.MediaControllerRegistry
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
@@ -36,6 +37,7 @@ import io.ktor.server.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.server.request.receiveText
 import io.ktor.server.response.header
 import io.ktor.server.response.respond
+import io.ktor.server.response.respondBytes
 import io.ktor.server.response.respondText
 import io.ktor.server.routing.get
 import io.ktor.server.routing.post
@@ -85,9 +87,10 @@ import kotlin.time.Duration.Companion.seconds
  * Embedded Ktor HTTPS + WSS server running on port 8765 inside `BridgeServerService`.
  *
  * Implements `protocol/SPEC.md`:
- * - `GET  /api/v1/info`  (unauthenticated device & cert fingerprint info)
- * - `POST /api/v1/pair`  (PIN-protected, rate-limited pairing returning 256-bit bearer token)
- * - `GET  /api/v1/ws`    (strict `Authorization: Bearer <token>` verified BEFORE upgrade)
+ * - `GET  /api/v1/info`    (unauthenticated device & cert fingerprint info)
+ * - `POST /api/v1/pair`    (PIN-protected, rate-limited pairing returning 256-bit bearer token)
+ * - `GET  /api/v1/ws`      (strict `Authorization: Bearer <token>` verified BEFORE upgrade)
+ * - `GET  /api/v1/artwork` (strict `Authorization: Bearer <token>`, returns cached image bytes)
  */
 class BridgeHttpServer(
     private val deviceId: String,
@@ -99,6 +102,7 @@ class BridgeHttpServer(
     private val onRequestListenerRebind: () -> Unit,
     private val port: Int = BridgeConstants.DEFAULT_PORT,
     private val onPipelineConfigured: ((ChannelPipeline) -> Unit)? = null,
+    private val artworkStore: MediaArtworkStore = MediaArtworkStore(),
 ) {
     private val activeSessions = CopyOnWriteArraySet<DefaultWebSocketServerSession>()
     private var serverScope: CoroutineScope? = null
@@ -306,10 +310,10 @@ class BridgeHttpServer(
             }
 
             // Route-scoped plugin ensures missing/invalid Bearer tokens return HTTP 401
-            // strictly on `/api/v1/ws` *before* Ktor performs the WebSocket 101 upgrade.
+            // strictly on protected routes *before* WebSocket upgrade or artwork response.
             // (In Ktor 3, calling bare `intercept(ApplicationCallPipeline.Plugins)` inside
             // `route {}` resolves to the outer `Application.intercept`, protecting all routes!)
-            val wsAuthPlugin = createRouteScopedPlugin("WsBearerAuth") {
+            val bearerAuthPlugin = createRouteScopedPlugin("BearerAuth") {
                 onCall { call ->
                     val token = extractBearerToken(
                         call.request.headers[HttpHeaders.Authorization],
@@ -325,10 +329,33 @@ class BridgeHttpServer(
             }
 
             route("/api/v1/ws") {
-                install(wsAuthPlugin)
+                install(bearerAuthPlugin)
 
                 webSocket {
                     handleWebSocketSession(this)
+                }
+            }
+
+            route("/api/v1/artwork") {
+                install(bearerAuthPlugin)
+
+                get {
+                    val artwork = artworkStore.current()
+                    if (artwork == null) {
+                        call.respondError(
+                            HttpStatusCode.NotFound,
+                            "no_artwork",
+                            "No active media artwork available",
+                        )
+                        return@get
+                    }
+                    call.response.header(HttpHeaders.ETag, "\"${artwork.hash}\"")
+                    call.response.header(HttpHeaders.CacheControl, "private, max-age=60")
+                    call.respondBytes(
+                        bytes = artwork.bytes,
+                        contentType = ContentType.parse(artwork.contentType),
+                        status = HttpStatusCode.OK,
+                    )
                 }
             }
         }

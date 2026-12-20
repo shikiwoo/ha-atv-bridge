@@ -157,6 +157,10 @@ class BridgeCoordinator(DataUpdateCoordinator[BridgeState]):
         """Send a command action to the TV bridge."""
         return await self.ws_client.async_send_command(action)
 
+    async def async_fetch_artwork(self) -> tuple[bytes | None, str | None]:
+        """Fetch active media artwork bytes from the TV bridge."""
+        return await self.ws_client.async_fetch_artwork()
+
     async def async_request_listener_rebind(self) -> dict[str, Any] | None:
         """Ask the TV app to soft-rebind its NotificationListenerService."""
         return await self.ws_client.async_send_command(CMD_REQUEST_LISTENER_REBIND)

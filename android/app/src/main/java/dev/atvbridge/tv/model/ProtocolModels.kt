@@ -180,6 +180,8 @@ data class MediaSnapshot(
     @SerialName("position_ts") val positionTs: Long? = null,
     @SerialName("playback_speed") val playbackSpeed: Double = 0.0,
     @SerialName("supported_actions") val supportedActions: List<String> = emptyList(),
+    @SerialName("artwork_url") val artworkUrl: String? = null,
+    @SerialName("artwork_hash") val artworkHash: String? = null,
 ) {
     companion object {
         val IDLE = MediaSnapshot()

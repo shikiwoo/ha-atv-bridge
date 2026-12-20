@@ -96,7 +96,16 @@ def _assert_state_schema(payload: dict[str, Any]) -> None:
     assert isinstance(media["playback_speed"], (int, float))
     assert isinstance(media["supported_actions"], list)
     assert set(media["supported_actions"]).issubset(TRANSPORT_ACTIONS)
-    for opt_str in ("app_id", "app_name", "title", "subtitle", "artist", "album"):
+    for opt_str in (
+        "app_id",
+        "app_name",
+        "title",
+        "subtitle",
+        "artist",
+        "album",
+        "artwork_url",
+        "artwork_hash",
+    ):
         assert media[opt_str] is None or isinstance(media[opt_str], str)
     for opt_int in ("duration_ms", "position_ms", "position_ts"):
         val = media[opt_int]
@@ -229,6 +238,8 @@ def test_models_parse_vectors(v1_vectors: dict[str, Any]) -> None:
     assert playing.media.duration_ms == 600000
     assert playing.media.position_ms == 42000
     assert "pause" in playing.media.supported_actions
+    assert playing.media.artwork_url == "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg"
+    assert playing.media.artwork_hash == "0123456789abcdef"
 
     fallback = parse_state_payload(
         v1_vectors["state_update_degraded_audio_fallback"]["payload"]
@@ -264,9 +275,11 @@ def test_models_ignore_unknown_extra_fields(v1_vectors: dict[str, Any]) -> None:
 
     state_data = copy.deepcopy(v1_vectors["state_update_playing"]["payload"])
     state_data["hdr_mode"] = "dolby_vision"
-    state_data["media"]["artwork_url"] = "https://example.invalid/art.jpg"
+    state_data["media"]["future_media_field"] = "ignored"
     parsed_state = parse_state_payload(state_data)
     assert parsed_state.media.title == "Sample Video Title"
+    assert parsed_state.media.artwork_url == "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg"
+    assert parsed_state.media.artwork_hash == "0123456789abcdef"
 
     health_data = copy.deepcopy(v1_vectors["health_update_healthy"]["payload"])
     health_data["memory_mb"] = 42
@@ -280,6 +293,15 @@ def test_models_ignore_unknown_extra_fields(v1_vectors: dict[str, Any]) -> None:
     hello_data["health"]["new_metric"] = 99
     parsed_hello = parse_hello_payload(hello_data)
     assert parsed_hello.model == "TCL 55C6K"
+
+
+def test_models_backward_compat_without_artwork_fields(v1_vectors: dict[str, Any]) -> None:
+    state_data = copy.deepcopy(v1_vectors["state_update_playing"]["payload"])
+    state_data["media"].pop("artwork_url", None)
+    state_data["media"].pop("artwork_hash", None)
+    parsed = parse_state_payload(state_data)
+    assert parsed.media.artwork_url is None
+    assert parsed.media.artwork_hash is None
 
 
 @pytest.mark.parametrize(

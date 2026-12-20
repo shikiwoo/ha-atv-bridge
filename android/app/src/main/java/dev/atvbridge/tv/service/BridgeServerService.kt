@@ -145,6 +145,7 @@ class BridgeServerService : Service() {
                     controllerRegistry = bridgeApp.controllerRegistry,
                     onRequestListenerRebind = { requestListenerRebind() },
                     port = BridgeConstants.DEFAULT_PORT,
+                    artworkStore = bridgeApp.artworkStore,
                 )
                 httpServer = server
                 server.start()

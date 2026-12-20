@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from datetime import UTC, datetime
 from typing import Any
 
@@ -65,10 +66,13 @@ class BridgeMediaPlayer(BridgeEntity, MediaPlayerEntity):
 
     _attr_device_class = MediaPlayerDeviceClass.TV
     _attr_name = None
+    _attr_media_image_remotely_accessible = False
 
     def __init__(self, coordinator: BridgeCoordinator) -> None:
         super().__init__(coordinator)
         self._attr_unique_id = f"{self._device_id}_media_player"
+        self._cached_image_hash: str | None = None
+        self._cached_image: tuple[bytes | None, str | None] = (None, None)
 
     @property
     def available(self) -> bool:
@@ -181,6 +185,65 @@ class BridgeMediaPlayer(BridgeEntity, MediaPlayerEntity):
     def app_name(self) -> str | None:
         """Return active media app display name."""
         return self.coordinator.data.state.media.app_name
+
+    def _has_active_artwork(self) -> bool:
+        if not self.coordinator.data.connected:
+            return False
+        resolved, _ = self._resolve_state_and_source()
+        if resolved not in (
+            MediaPlayerState.PLAYING,
+            MediaPlayerState.PAUSED,
+            MediaPlayerState.BUFFERING,
+        ):
+            return False
+        media = self.coordinator.data.state.media
+        return bool(media.artwork_url or media.artwork_hash)
+
+    @property
+    def media_image_url(self) -> str | None:
+        """Return external artwork URL for the currently playing media."""
+        if not self._has_active_artwork():
+            return None
+        return self.coordinator.data.state.media.artwork_url
+
+    @property
+    def media_image_hash(self) -> str | None:
+        """Return a stable cache-busting hash for the active media artwork."""
+        if not self._has_active_artwork():
+            return None
+        media = self.coordinator.data.state.media
+        if media.artwork_url and media.artwork_hash:
+            return hashlib.sha256(
+                f"{media.artwork_url}|{media.artwork_hash}".encode()
+            ).hexdigest()[:16]
+        if media.artwork_hash:
+            return media.artwork_hash
+        if media.artwork_url:
+            return hashlib.sha256(media.artwork_url.encode()).hexdigest()[:16]
+        return None
+
+    async def async_get_media_image(self) -> tuple[bytes | None, str | None]:
+        """Fetch artwork from remote URL, falling back to authenticated TV endpoint."""
+        if not self._has_active_artwork():
+            return None, None
+
+        cache_key = self.media_image_hash
+        if cache_key and cache_key == self._cached_image_hash:
+            return self._cached_image
+
+        media = self.coordinator.data.state.media
+        image: bytes | None = None
+        content_type: str | None = None
+        if media.artwork_url:
+            image, content_type = await super().async_get_media_image()
+        if image is None and media.artwork_hash:
+            image, content_type = await self.coordinator.async_fetch_artwork()
+
+        if image is not None and cache_key:
+            self._cached_image_hash = cache_key
+            self._cached_image = (image, content_type)
+
+        return image, content_type
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:

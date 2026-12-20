@@ -4,6 +4,7 @@ import dev.atvbridge.tv.model.AudioMonitorHealth
 import dev.atvbridge.tv.model.HealthUpdatePayload
 import dev.atvbridge.tv.model.ListenerHealth
 import dev.atvbridge.tv.model.MediaSnapshot
+import dev.atvbridge.tv.model.MediaState
 import dev.atvbridge.tv.model.OverallHealth
 import dev.atvbridge.tv.model.StateUpdatePayload
 import dev.atvbridge.tv.model.SubsystemsHealth
@@ -109,6 +110,17 @@ class BridgeStateStore(
 
     fun clearMedia(activeSessionCount: Int = 0) {
         updateMedia(MediaSnapshot.IDLE, activeSessionCount)
+    }
+
+    fun updateMediaArtworkHash(artworkHash: String?) {
+        _state.update { current ->
+            if (artworkHash != null &&
+                current.media.state in setOf(MediaState.IDLE, MediaState.STOPPED)
+            ) {
+                return@update current
+            }
+            current.copy(media = current.media.copy(artworkHash = artworkHash))
+        }
     }
 
     fun updatePower(screenOn: Boolean) {

@@ -128,4 +128,33 @@ class BridgeStateStoreTest {
         assertEquals(MediaState.IDLE, store.currentState().media.state)
         assertEquals(0, store.currentHealth().activeSessions)
     }
+
+    @Test
+    fun `updateMediaArtworkHash updates active media and ignores idle or stopped`() {
+        val store = BridgeStateStore()
+
+        // Ignored when idle
+        store.updateMediaArtworkHash("0123456789abcdef")
+        assertNull(store.currentState().media.artworkHash)
+
+        // Ignored when stopped
+        store.updateMedia(
+            MediaSnapshot(state = MediaState.STOPPED, title = "Stopped Video"),
+            activeSessionCount = 1,
+        )
+        store.updateMediaArtworkHash("0123456789abcdef")
+        assertNull(store.currentState().media.artworkHash)
+
+        // Applied when playing
+        store.updateMedia(
+            MediaSnapshot(state = MediaState.PLAYING, title = "Live Video"),
+            activeSessionCount = 1,
+        )
+        store.updateMediaArtworkHash("0123456789abcdef")
+        assertEquals("0123456789abcdef", store.currentState().media.artworkHash)
+
+        // Can clear back to null while active
+        store.updateMediaArtworkHash(null)
+        assertNull(store.currentState().media.artworkHash)
+    }
 }

@@ -1,14 +1,18 @@
 package dev.atvbridge.tv.listener
 
+import android.app.Notification
 import android.content.ComponentName
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.media.MediaMetadata
 import android.media.session.MediaController
 import android.media.session.MediaSession
 import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
+import android.os.Build
 import android.service.notification.NotificationListenerService
+import android.service.notification.StatusBarNotification
 import android.util.Log
 import dev.atvbridge.tv.BridgeApplication
 import dev.atvbridge.tv.model.ContentTypeValue
@@ -16,6 +20,13 @@ import dev.atvbridge.tv.model.ListenerHealth
 import dev.atvbridge.tv.model.MediaSnapshot
 import dev.atvbridge.tv.model.MediaState
 import dev.atvbridge.tv.model.UsageStatsHealth
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Thin passive producer that observes active Android TV [MediaController] sessions and
@@ -34,6 +45,21 @@ class MediaNotificationListener : NotificationListenerService() {
 
     private var mediaSessionManager: MediaSessionManager? = null
     private lateinit var componentName: ComponentName
+
+    private val listenerScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val artworkGeneration = AtomicLong(0L)
+
+    @Volatile
+    private var artworkJob: Job? = null
+
+    @Volatile
+    private var lastArtworkSourceKey: String? = null
+
+    @Volatile
+    private var lastArtworkHash: String? = null
+
+    @Volatile
+    private var pendingArtworkSourceKey: String? = null
 
     private val bridgeApp: BridgeApplication
         get() = application as BridgeApplication
@@ -81,6 +107,7 @@ class MediaNotificationListener : NotificationListenerService() {
     override fun onListenerDisconnected() {
         Log.w(TAG, "NotificationListenerService disconnected by system")
         cleanupListeners()
+        clearArtworkState()
         bridgeApp.controllerRegistry.clear()
         bridgeApp.stateStore.clearMedia(activeSessionCount = 0)
         bridgeApp.stateStore.updateNotificationListenerHealth(
@@ -90,9 +117,36 @@ class MediaNotificationListener : NotificationListenerService() {
         super.onListenerDisconnected()
     }
 
+    override fun onNotificationPosted(sbn: StatusBarNotification?) {
+        super.onNotificationPosted(sbn)
+        if (sbn == null) return
+        val currentMedia = bridgeApp.stateStore.currentState().media
+        val isActive = currentMedia.state in ACTIVE_MEDIA_STATES
+        if (isActive &&
+            currentMedia.appId == sbn.packageName &&
+            currentMedia.artworkUrl == null &&
+            currentMedia.artworkHash == null &&
+            pendingArtworkSourceKey == null
+        ) {
+            publishPrimarySession()
+        }
+    }
+
     override fun onDestroy() {
         cleanupListeners()
+        clearArtworkState()
+        listenerScope.cancel()
         super.onDestroy()
+    }
+
+    private fun clearArtworkState() {
+        artworkGeneration.incrementAndGet()
+        artworkJob?.cancel()
+        artworkJob = null
+        lastArtworkSourceKey = null
+        lastArtworkHash = null
+        pendingArtworkSourceKey = null
+        bridgeApp.artworkStore.clear()
     }
 
     private fun cleanupListeners() {
@@ -160,6 +214,7 @@ class MediaNotificationListener : NotificationListenerService() {
     private fun publishPrimarySession() {
         val controllers = trackedControllers.values.map { it.first }
         if (controllers.isEmpty()) {
+            clearArtworkState()
             bridgeApp.controllerRegistry.clear()
             bridgeApp.stateStore.clearMedia(activeSessionCount = 0)
             return
@@ -216,6 +271,16 @@ class MediaNotificationListener : NotificationListenerService() {
             ?: metadata?.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST)
         val album = metadata?.getString(MediaMetadata.METADATA_KEY_ALBUM)
 
+        val (artworkUrl, artworkHash) = resolveArtwork(
+            controller = controller,
+            metadata = metadata,
+            packageName = packageName,
+            stateStr = stateStr,
+            title = title,
+            artist = artist,
+            duration = duration,
+        )
+
         return MediaSnapshot(
             state = stateStr,
             appId = packageName,
@@ -230,7 +295,202 @@ class MediaNotificationListener : NotificationListenerService() {
             positionTs = positionTs,
             playbackSpeed = speed,
             supportedActions = mapSupportedActions(playbackState?.actions ?: 0L),
+            artworkUrl = artworkUrl,
+            artworkHash = artworkHash,
         )
+    }
+
+    private fun resolveArtwork(
+        controller: MediaController,
+        metadata: MediaMetadata?,
+        packageName: String?,
+        stateStr: String,
+        title: String?,
+        artist: String?,
+        duration: Long?,
+    ): Pair<String?, String?> {
+        if (stateStr !in ACTIVE_MEDIA_STATES) {
+            clearArtworkState()
+            return null to null
+        }
+
+        val uriCandidates = listOfNotNull(
+            metadata?.getString(MediaMetadata.METADATA_KEY_ART_URI),
+            metadata?.getString(MediaMetadata.METADATA_KEY_ALBUM_ART_URI),
+            metadata?.getString(MediaMetadata.METADATA_KEY_DISPLAY_ICON_URI),
+            metadata?.description?.iconUri?.toString(),
+        )
+
+        val explicitArtworkUrl = uriCandidates.firstNotNullOfOrNull {
+            ArtworkExtractor.sanitizeRemoteArtworkUrl(it)
+        }
+        val localContentUri = uriCandidates.firstOrNull {
+            ArtworkExtractor.isContentOrResourceUri(it)
+        }
+        val metadataBitmap = extractMetadataBitmap(metadata)
+
+        val mediaId = metadata?.getString(MediaMetadata.METADATA_KEY_MEDIA_ID)
+        val mediaUri = metadata?.getString(MediaMetadata.METADATA_KEY_MEDIA_URI)
+        val youtubeFallbackUrl = if (
+            explicitArtworkUrl == null &&
+            metadataBitmap == null &&
+            localContentUri == null
+        ) {
+            ArtworkExtractor.extractYouTubeThumbnailUrl(packageName, mediaId, mediaUri)
+        } else {
+            null
+        }
+        val finalArtworkUrl = explicitArtworkUrl ?: youtubeFallbackUrl
+
+        val notifSbn = if (
+            explicitArtworkUrl == null &&
+            metadataBitmap == null &&
+            localContentUri == null
+        ) {
+            findMatchingMediaNotification(controller)
+        } else {
+            null
+        }
+
+        val baseIdentity = "$packageName|${title.orEmpty()}|${artist.orEmpty()}|${duration ?: -1L}|${mediaId.orEmpty()}"
+        val sourceKey: String? = when {
+            metadataBitmap != null -> {
+                "bmp|$baseIdentity|${metadataBitmap.width}x${metadataBitmap.height}|${metadataBitmap.generationId}"
+            }
+            localContentUri != null -> "uri|$baseIdentity|$localContentUri"
+            notifSbn != null -> "notif|${notifSbn.key}|${notifSbn.postTime}|$baseIdentity"
+            else -> null
+        }
+
+        if (sourceKey == null) {
+            clearArtworkState()
+            return finalArtworkUrl to null
+        }
+
+        val cachedHash = lastArtworkHash
+        if (sourceKey == lastArtworkSourceKey &&
+            cachedHash != null &&
+            bridgeApp.artworkStore.current()?.hash == cachedHash
+        ) {
+            return finalArtworkUrl to cachedHash
+        }
+
+        if (sourceKey == pendingArtworkSourceKey && artworkJob?.isActive == true) {
+            return finalArtworkUrl to null
+        }
+
+        val bitmapCopy = when {
+            metadataBitmap != null -> safeCopyBitmap(metadataBitmap)
+            notifSbn != null -> {
+                val notifBmp = ArtworkExtractor.extractNotificationBitmap(this, notifSbn.notification)
+                if (notifBmp != null) safeCopyBitmap(notifBmp) else null
+            }
+            else -> null
+        }
+
+        if (bitmapCopy == null && localContentUri == null) {
+            clearArtworkState()
+            return finalArtworkUrl to null
+        }
+
+        bridgeApp.artworkStore.clear()
+        lastArtworkSourceKey = null
+        lastArtworkHash = null
+        pendingArtworkSourceKey = sourceKey
+        val gen = artworkGeneration.incrementAndGet()
+        artworkJob?.cancel()
+        artworkJob = listenerScope.launch {
+            val jpegBytes = try {
+                if (bitmapCopy != null) {
+                    ArtworkExtractor.encodeBitmapToJpeg(bitmapCopy)
+                } else {
+                    ArtworkExtractor.loadContentUriAsJpeg(this@MediaNotificationListener, localContentUri!!)
+                }
+            } finally {
+                if (bitmapCopy != null && !bitmapCopy.isRecycled) {
+                    bitmapCopy.recycle()
+                }
+            }
+
+            if (artworkGeneration.get() != gen) {
+                return@launch
+            }
+
+            if (jpegBytes != null) {
+                val entry = bridgeApp.artworkStore.update(jpegBytes, "image/jpeg")
+                lastArtworkSourceKey = sourceKey
+                lastArtworkHash = entry.hash
+                pendingArtworkSourceKey = null
+                bridgeApp.stateStore.updateMediaArtworkHash(entry.hash)
+            } else {
+                pendingArtworkSourceKey = null
+            }
+        }
+
+        return finalArtworkUrl to null
+    }
+
+    private fun extractMetadataBitmap(metadata: MediaMetadata?): Bitmap? {
+        if (metadata == null) return null
+        val candidates = listOf(
+            metadata.getBitmap(MediaMetadata.METADATA_KEY_ART),
+            metadata.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART),
+            metadata.getBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON),
+            metadata.description?.iconBitmap,
+        )
+        return candidates.firstOrNull { bmp ->
+            bmp != null && !bmp.isRecycled && bmp.width > 0 && bmp.height > 0
+        }
+    }
+
+    private fun safeCopyBitmap(source: Bitmap): Bitmap? {
+        return try {
+            if (source.isRecycled || source.width <= 0 || source.height <= 0) {
+                null
+            } else {
+                source.copy(Bitmap.Config.ARGB_8888, false)
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun findMatchingMediaNotification(controller: MediaController): StatusBarNotification? {
+        val active = try {
+            activeNotifications
+        } catch (_: Throwable) {
+            return null
+        } ?: return null
+
+        val targetToken = controller.sessionToken
+        val targetPackage = controller.packageName
+        var packageFallback: StatusBarNotification? = null
+
+        for (sbn in active) {
+            val notification = sbn.notification ?: continue
+            val extras = notification.extras
+            val sessionToken: MediaSession.Token? = try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    extras?.getParcelable(Notification.EXTRA_MEDIA_SESSION, MediaSession.Token::class.java)
+                } else {
+                    extras?.getParcelable(Notification.EXTRA_MEDIA_SESSION)
+                }
+            } catch (_: Throwable) {
+                null
+            }
+            val hasImage = notification.getLargeIcon() != null ||
+                extras?.containsKey(Notification.EXTRA_PICTURE) == true
+            if (!hasImage) continue
+
+            if (sessionToken != null && sessionToken == targetToken) {
+                return sbn
+            }
+            if (packageFallback == null && sbn.packageName == targetPackage) {
+                packageFallback = sbn
+            }
+        }
+        return packageFallback
     }
 
     private fun mapPlaybackState(rawState: Int?): String = when (rawState) {
@@ -295,6 +555,12 @@ class MediaNotificationListener : NotificationListenerService() {
 
     companion object {
         private const val TAG = "MediaNotifListener"
+
+        private val ACTIVE_MEDIA_STATES = setOf(
+            MediaState.PLAYING,
+            MediaState.PAUSED,
+            MediaState.BUFFERING,
+        )
 
         private val KNOWN_VIDEO_PACKAGES = listOf(
             "youtube",

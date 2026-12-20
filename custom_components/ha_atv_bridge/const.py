@@ -25,6 +25,7 @@ ADB_CMD_REBIND_LISTENER = (
 API_INFO_PATH = "/api/v1/info"
 API_PAIR_PATH = "/api/v1/pair"
 API_WS_PATH = "/api/v1/ws"
+API_ARTWORK_PATH = "/api/v1/artwork"
 
 # Config / option keys
 CONF_HOST = "host"

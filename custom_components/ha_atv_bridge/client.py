@@ -16,6 +16,7 @@ from typing import Any, NoReturn
 import aiohttp
 
 from .const import (
+    API_ARTWORK_PATH,
     API_INFO_PATH,
     API_PAIR_PATH,
     API_WS_PATH,
@@ -45,6 +46,8 @@ from .models import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+MAX_ARTWORK_BYTES = 2 * 1024 * 1024
 
 Callback = Callable[..., Any | Awaitable[Any]]
 
@@ -351,6 +354,64 @@ async def _safe_error_message(resp: aiohttp.ClientResponse) -> str | None:
         if msg:
             return str(msg)
     return None
+
+
+async def async_fetch_artwork(
+    host: str,
+    port: int,
+    token: str,
+    cert_fp: str,
+    *,
+    session: aiohttp.ClientSession | None = None,
+    timeout: float = 10.0,
+) -> tuple[bytes | None, str | None]:
+    """Fetch GET /api/v1/artwork using pinned TLS and Bearer auth."""
+    url = f"https://{_format_host(host)}:{port}{API_ARTWORK_PATH}"
+    try:
+        fingerprint = _build_pinned_fingerprint(cert_fp)
+    except ValueError as err:
+        _LOGGER.warning("Invalid certificate fingerprint for artwork fetch: %s", err)
+        return None, None
+
+    client_timeout = aiohttp.ClientTimeout(total=timeout)
+    headers = {"Authorization": f"Bearer {token}"}
+    owns_session = session is None
+    active_session = session or aiohttp.ClientSession(timeout=client_timeout)
+    try:
+        async with active_session.get(
+            url, headers=headers, ssl=fingerprint, timeout=client_timeout
+        ) as resp:
+            if resp.status == 404:
+                return None, None
+            if resp.status != 200:
+                _LOGGER.debug("Artwork fetch from %s returned HTTP %s", url, resp.status)
+                return None, None
+            data = await resp.content.read(MAX_ARTWORK_BYTES + 1)
+            if len(data) > MAX_ARTWORK_BYTES:
+                _LOGGER.warning(
+                    "Artwork from %s exceeded %d bytes; ignoring",
+                    url,
+                    MAX_ARTWORK_BYTES,
+                )
+                return None, None
+            if not data:
+                return None, None
+            content_type = resp.content_type or "image/jpeg"
+            return data, content_type
+    except aiohttp.ServerFingerprintMismatch as err:
+        _LOGGER.warning(
+            "Certificate fingerprint mismatch fetching artwork from %s: expected %s, got %s",
+            url,
+            err.expected.hex(),
+            err.got.hex(),
+        )
+        return None, None
+    except (TimeoutError, aiohttp.ClientError, OSError) as err:
+        _LOGGER.debug("Failed fetching artwork from %s: %s", url, err)
+        return None, None
+    finally:
+        if owns_session:
+            await active_session.close()
 
 
 class BridgeWsClient:
@@ -678,6 +739,24 @@ class BridgeWsClient:
             "payload": payload,
         }
         await ws.send_json(frame)
+
+    async def async_fetch_artwork(
+        self, timeout: float = 10.0
+    ) -> tuple[bytes | None, str | None]:
+        """Fetch active media artwork bytes from the TV bridge."""
+        reusable_session = (
+            self._session
+            if self._session is not None and not self._session.closed
+            else None
+        )
+        return await async_fetch_artwork(
+            host=self._host,
+            port=self._port,
+            token=self._token,
+            cert_fp=self._cert_fp,
+            session=reusable_session,
+            timeout=timeout,
+        )
 
     async def async_send_command(
         self,

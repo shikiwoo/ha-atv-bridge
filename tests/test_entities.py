@@ -61,6 +61,8 @@ class FakeCoordinator:
         self.recovery = FakeRecovery()
         self.sent_commands: list[str] = []
         self.last_update_success = True
+        self.artwork_response: tuple[bytes | None, str | None] = (None, None)
+        self.artwork_fetch_calls = 0
 
     @property
     def derived_health(self) -> str:
@@ -68,6 +70,10 @@ class FakeCoordinator:
 
     async def async_send_command(self, action: str) -> None:
         self.sent_commands.append(action)
+
+    async def async_fetch_artwork(self) -> tuple[bytes | None, str | None]:
+        self.artwork_fetch_calls += 1
+        return self.artwork_response
 
 
 def _healthy_health() -> HealthSnapshot:
@@ -250,3 +256,102 @@ def test_notification_listener_binary_sensor() -> None:
     )
     bs_off = NotificationListenerBinarySensor(FakeCoordinator(disconnected))
     assert bs_off.available is False
+
+
+async def test_media_player_artwork_properties_fallback_and_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from homeassistant.components.media_player import MediaPlayerEntity
+
+    url_calls: list[str] = []
+
+    async def fake_super_get_media_image(
+        self: BridgeMediaPlayer,
+    ) -> tuple[bytes | None, str | None]:
+        url_calls.append(self.media_image_url or "")
+        return (None, None)
+
+    monkeypatch.setattr(MediaPlayerEntity, "async_get_media_image", fake_super_get_media_image)
+
+    # Local artwork only
+    local_state = BridgeState(
+        connected=True,
+        device_id="dev-123",
+        state=StateSnapshot(
+            screen_on=True,
+            media=MediaSnapshot(state="playing", artwork_hash="abcd1234abcd1234"),
+        ),
+        health=_healthy_health(),
+    )
+    coord = FakeCoordinator(local_state)
+    coord.artwork_response = (b"LOCALJPEG", "image/jpeg")
+    mp = BridgeMediaPlayer(coord)
+    assert mp.media_image_remotely_accessible is False
+    assert mp.media_image_url is None
+    assert mp.media_image_hash == "abcd1234abcd1234"
+    assert await mp.async_get_media_image() == (b"LOCALJPEG", "image/jpeg")
+    # Cached hit avoids refetch
+    assert await mp.async_get_media_image() == (b"LOCALJPEG", "image/jpeg")
+    assert coord.artwork_fetch_calls == 1
+
+    # Remote URL failing falls back to local TV artwork
+    both_state = BridgeState(
+        connected=True,
+        device_id="dev-123",
+        state=StateSnapshot(
+            screen_on=True,
+            media=MediaSnapshot(
+                state="playing",
+                artwork_url="https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg",
+                artwork_hash="1111222233334444",
+            ),
+        ),
+        health=_healthy_health(),
+    )
+    coord.data = both_state
+    coord.artwork_response = (b"FALLBACKJPEG", "image/jpeg")
+    assert mp.media_image_url == "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg"
+    assert mp.media_image_hash is not None
+    assert mp.media_image_hash != "abcd1234abcd1234"
+    assert await mp.async_get_media_image() == (b"FALLBACKJPEG", "image/jpeg")
+    assert url_calls == ["https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg"]
+    assert coord.artwork_fetch_calls == 2
+
+    # Cleared when idle, screen off, or disconnected
+    for inactive in (
+        BridgeState(
+            connected=True,
+            device_id="dev-123",
+            state=StateSnapshot(
+                screen_on=True,
+                media=MediaSnapshot(
+                    state="idle",
+                    artwork_url="https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg",
+                    artwork_hash="1111222233334444",
+                ),
+            ),
+            health=_healthy_health(),
+        ),
+        BridgeState(
+            connected=True,
+            device_id="dev-123",
+            state=StateSnapshot(
+                screen_on=False,
+                media=MediaSnapshot(state="playing", artwork_hash="1111222233334444"),
+            ),
+            health=_healthy_health(),
+        ),
+        BridgeState(
+            connected=False,
+            device_id="dev-123",
+            state=StateSnapshot(
+                screen_on=True,
+                media=MediaSnapshot(state="playing", artwork_hash="1111222233334444"),
+            ),
+            health=_healthy_health(),
+        ),
+    ):
+        coord.data = inactive
+        assert mp.media_image_url is None
+        assert mp.media_image_hash is None
+        assert await mp.async_get_media_image() == (None, None)

@@ -7,6 +7,7 @@ import dev.atvbridge.tv.security.TlsCertManager
 import dev.atvbridge.tv.security.TokenStorage
 import dev.atvbridge.tv.server.BridgeHttpServer
 import dev.atvbridge.tv.state.BridgeStateStore
+import dev.atvbridge.tv.state.MediaArtworkStore
 import dev.atvbridge.tv.state.MediaControllerRegistry
 import io.ktor.server.engine.EngineSSLConnectorConfig
 import io.ktor.server.netty.NettyApplicationEngine
@@ -137,17 +138,20 @@ class BridgeHttpServerTest {
         port: Int,
         tlsMaterial: TlsCertManager.TlsMaterial,
         stateStore: BridgeStateStore = BridgeStateStore(),
+        pairingManager: PairingManager = PairingManager(InMemoryTokenStorage()),
+        artworkStore: MediaArtworkStore = MediaArtworkStore(),
         onPipelineConfigured: ((ChannelPipeline) -> Unit)? = null,
     ): BridgeHttpServer = BridgeHttpServer(
         deviceId = "test-device-id",
         model = "TCL 55C6K",
         tlsMaterial = tlsMaterial,
         stateStore = stateStore,
-        pairingManager = PairingManager(InMemoryTokenStorage()),
+        pairingManager = pairingManager,
         controllerRegistry = MediaControllerRegistry(),
         onRequestListenerRebind = {},
         port = port,
         onPipelineConfigured = onPipelineConfigured,
+        artworkStore = artworkStore,
     )
 
     @Test
@@ -270,6 +274,70 @@ class BridgeHttpServerTest {
                 "Expected SSL/NotSslRecordException detail in lastError: $lastError",
                 lastError.contains("NotSslRecordException") || lastError.contains("SSL"),
             )
+        } finally {
+            server.stop()
+        }
+    }
+
+    @Test
+    fun `artwork endpoint requires bearer auth returns 404 when empty and serves image bytes when cached`() {
+        val tempP12 = File.createTempFile("bridge_tls_art_", ".p12").apply { deleteOnExit() }
+        val tlsMaterial = createTestTlsMaterial(tempP12)
+        val port = pickFreePort()
+        val pairingManager = PairingManager(InMemoryTokenStorage())
+        val artworkStore = MediaArtworkStore()
+
+        val pin = pairingManager.startPairing()
+        val pairResult = pairingManager.attemptPair(pin, "ha-test", "Test HA")
+        assertTrue(pairResult is dev.atvbridge.tv.security.PairAttemptResult.Success)
+        val token = (pairResult as dev.atvbridge.tv.security.PairAttemptResult.Success).token
+
+        val server = newServer(
+            port = port,
+            tlsMaterial = tlsMaterial,
+            pairingManager = pairingManager,
+            artworkStore = artworkStore,
+        )
+        server.start()
+        try {
+            fun openConn(path: String, authToken: String? = null): HttpsURLConnection {
+                return (URL("https://127.0.0.1:$port$path").openConnection() as HttpsURLConnection).apply {
+                    sslSocketFactory = trustAllSslContext().socketFactory
+                    hostnameVerifier = HostnameVerifier { _, _ -> true }
+                    connectTimeout = 3_000
+                    readTimeout = 3_000
+                    if (authToken != null) {
+                        setRequestProperty("Authorization", "Bearer $authToken")
+                    }
+                }
+            }
+
+            // /api/v1/info remains unauthenticated
+            val infoConn = openConn("/api/v1/info")
+            assertEquals(200, infoConn.responseCode)
+            infoConn.disconnect()
+
+            // /api/v1/artwork rejects missing bearer token
+            val unauthConn = openConn("/api/v1/artwork")
+            assertEquals(401, unauthConn.responseCode)
+            unauthConn.disconnect()
+
+            // /api/v1/artwork returns 404 when empty
+            val emptyConn = openConn("/api/v1/artwork", token)
+            assertEquals(404, emptyConn.responseCode)
+            emptyConn.disconnect()
+
+            // /api/v1/artwork serves exact bytes, content type, and ETag when cached
+            val sampleBytes = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0x01, 0x02, 0xFF.toByte(), 0xD9.toByte())
+            val stored = artworkStore.update(sampleBytes, "image/jpeg")
+
+            val okConn = openConn("/api/v1/artwork", token)
+            assertEquals(200, okConn.responseCode)
+            assertTrue(okConn.contentType.startsWith("image/jpeg"))
+            assertEquals("\"${stored.hash}\"", okConn.getHeaderField("ETag"))
+            val bodyBytes = okConn.inputStream.use { it.readBytes() }
+            okConn.disconnect()
+            assertEquals(sampleBytes.toList(), bodyBytes.toList())
         } finally {
             server.stop()
         }

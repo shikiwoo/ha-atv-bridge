@@ -8,6 +8,7 @@ import dev.atvbridge.tv.security.AndroidTokenStorage
 import dev.atvbridge.tv.security.PairingManager
 import dev.atvbridge.tv.security.TlsCertManager
 import dev.atvbridge.tv.state.BridgeStateStore
+import dev.atvbridge.tv.state.MediaArtworkStore
 import dev.atvbridge.tv.state.MediaControllerRegistry
 import java.util.UUID
 
@@ -38,6 +39,9 @@ class BridgeApplication : Application() {
     lateinit var controllerRegistry: MediaControllerRegistry
         private set
 
+    lateinit var artworkStore: MediaArtworkStore
+        private set
+
     lateinit var tlsCertManager: TlsCertManager
         private set
 
@@ -61,6 +65,7 @@ class BridgeApplication : Application() {
             },
         )
         controllerRegistry = MediaControllerRegistry()
+        artworkStore = MediaArtworkStore()
         tlsCertManager = TlsCertManager(this, deviceId)
         pairingManager = PairingManager(AndroidTokenStorage(this))
     }

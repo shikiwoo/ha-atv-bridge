@@ -431,3 +431,242 @@ def test_media_player_ha_2026_8_no_standby_enum(monkeypatch: pytest.MonkeyPatch)
     finally:
         for mod_name in target_modules:
             sys.modules.pop(mod_name, None)
+
+
+async def test_media_player_artwork_fallback_and_caching_with_stubs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify BridgeMediaPlayer artwork properties, remote->TV fallback, cache, and clearing."""
+    import enum
+
+    from custom_components.ha_atv_bridge.models import (
+        BridgeState,
+        HealthSnapshot,
+        MediaSnapshot,
+        StateSnapshot,
+        SubsystemStatus,
+    )
+
+    class FakeMediaPlayerState(enum.StrEnum):
+        OFF = "off"
+        ON = "on"
+        IDLE = "idle"
+        PLAYING = "playing"
+        PAUSED = "paused"
+        BUFFERING = "buffering"
+
+    class FakeMediaPlayerEntityFeature(enum.IntFlag):
+        PAUSE = 1
+        STOP = 4096
+        PREVIOUS_TRACK = 16
+        NEXT_TRACK = 32
+        PLAY = 16384
+
+    class FakeMediaPlayerDeviceClass(enum.StrEnum):
+        TV = "tv"
+
+    class FakeMediaType(enum.StrEnum):
+        VIDEO = "video"
+        MUSIC = "music"
+        GAME = "game"
+
+    remote_results: list[tuple[bytes | None, str | None]] = []
+    remote_calls: list[str] = []
+
+    class FakeMediaPlayerEntity:
+        _attr_media_image_remotely_accessible = False
+
+        @property
+        def media_image_remotely_accessible(self) -> bool:
+            return self._attr_media_image_remotely_accessible
+
+        async def async_get_media_image(self) -> tuple[bytes | None, str | None]:
+            remote_calls.append(getattr(self, "media_image_url", "") or "")
+            if remote_results:
+                return remote_results.pop(0)
+            return None, None
+
+    class FakeCoordinatorEntity:
+        def __class_getitem__(cls, _item: Any) -> type[FakeCoordinatorEntity]:
+            return cls
+
+        def __init__(self, coordinator: Any) -> None:
+            self.coordinator = coordinator
+
+    class FakeDataUpdateCoordinator:
+        def __class_getitem__(cls, _item: Any) -> type[FakeDataUpdateCoordinator]:
+            return cls
+
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+    target_modules = (
+        "custom_components.ha_atv_bridge.coordinator",
+        "custom_components.ha_atv_bridge.entity",
+        "custom_components.ha_atv_bridge.media_player",
+    )
+
+    fake_modules: dict[str, types.ModuleType] = {
+        "homeassistant": _make_module("homeassistant"),
+        "homeassistant.components": _make_module("homeassistant.components"),
+        "homeassistant.components.media_player": _make_module(
+            "homeassistant.components.media_player",
+            MediaPlayerDeviceClass=FakeMediaPlayerDeviceClass,
+            MediaPlayerEntity=FakeMediaPlayerEntity,
+            MediaPlayerEntityFeature=FakeMediaPlayerEntityFeature,
+            MediaPlayerState=FakeMediaPlayerState,
+            MediaType=FakeMediaType,
+        ),
+        "homeassistant.config_entries": _make_module(
+            "homeassistant.config_entries",
+            ConfigEntry=object,
+        ),
+        "homeassistant.core": _make_module(
+            "homeassistant.core",
+            HomeAssistant=object,
+        ),
+        "homeassistant.helpers": _make_module("homeassistant.helpers"),
+        "homeassistant.helpers.device_registry": _make_module(
+            "homeassistant.helpers.device_registry",
+            DeviceInfo=dict,
+        ),
+        "homeassistant.helpers.entity_platform": _make_module(
+            "homeassistant.helpers.entity_platform",
+            AddEntitiesCallback=object,
+        ),
+        "homeassistant.helpers.update_coordinator": _make_module(
+            "homeassistant.helpers.update_coordinator",
+            CoordinatorEntity=FakeCoordinatorEntity,
+            DataUpdateCoordinator=FakeDataUpdateCoordinator,
+        ),
+    }
+
+    for mod_name in target_modules:
+        monkeypatch.delitem(sys.modules, mod_name, raising=False)
+    for mod_name, mod in fake_modules.items():
+        monkeypatch.setitem(sys.modules, mod_name, mod)
+
+    try:
+        media_player_mod = importlib.import_module(target_modules[2])
+        healthy = HealthSnapshot(
+            overall="healthy",
+            subsystems=SubsystemStatus(
+                notification_listener="bound",
+                usage_stats="granted",
+                audio_monitor="active",
+            ),
+        )
+        fetch_calls = 0
+        tv_artwork: tuple[bytes | None, str | None] = (b"TVJPEG", "image/jpeg")
+
+        async def fake_fetch_artwork() -> tuple[bytes | None, str | None]:
+            nonlocal fetch_calls
+            fetch_calls += 1
+            return tv_artwork
+
+        coord = types.SimpleNamespace(
+            data=BridgeState(
+                connected=True,
+                device_id="dev-123",
+                state=StateSnapshot(
+                    screen_on=True,
+                    media=MediaSnapshot(state="playing", artwork_hash="aaaa1111bbbb2222"),
+                ),
+                health=healthy,
+            ),
+            entry=types.SimpleNamespace(entry_id="entry-1", data={}),
+            standby_state="off",
+            treat_buffering_as_playing=True,
+            use_audio_fallback=True,
+            async_fetch_artwork=fake_fetch_artwork,
+        )
+        entity = media_player_mod.BridgeMediaPlayer(coord)
+
+        # Local TV artwork only + caching
+        assert entity.media_image_remotely_accessible is False
+        assert entity.media_image_url is None
+        assert entity.media_image_hash == "aaaa1111bbbb2222"
+        assert await entity.async_get_media_image() == (b"TVJPEG", "image/jpeg")
+        assert await entity.async_get_media_image() == (b"TVJPEG", "image/jpeg")
+        assert fetch_calls == 1
+
+        # Remote URL succeeds directly
+        remote_results.append((b"REMOTEJPEG", "image/jpeg"))
+        coord.data = BridgeState(
+            connected=True,
+            device_id="dev-123",
+            state=StateSnapshot(
+                screen_on=True,
+                media=MediaSnapshot(
+                    state="playing",
+                    artwork_url="https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg",
+                ),
+            ),
+            health=healthy,
+        )
+        assert entity.media_image_url == "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg"
+        assert await entity.async_get_media_image() == (b"REMOTEJPEG", "image/jpeg")
+        assert remote_calls == ["https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg"]
+        assert fetch_calls == 1
+
+        # Remote URL fails -> falls back to TV artwork endpoint
+        remote_results.append((None, None))
+        tv_artwork = (b"FALLBACKJPEG", "image/jpeg")
+        coord.data = BridgeState(
+            connected=True,
+            device_id="dev-123",
+            state=StateSnapshot(
+                screen_on=True,
+                media=MediaSnapshot(
+                    state="paused",
+                    artwork_url="https://i.ytimg.com/vi/abcdefghijk/hqdefault.jpg",
+                    artwork_hash="cccc3333dddd4444",
+                ),
+            ),
+            health=healthy,
+        )
+        assert await entity.async_get_media_image() == (b"FALLBACKJPEG", "image/jpeg")
+        assert len(remote_calls) == 2
+        assert fetch_calls == 2
+
+        # Cleared when idle / screen off / disconnected
+        for inactive_state in (
+            BridgeState(
+                connected=True,
+                device_id="dev-123",
+                state=StateSnapshot(
+                    screen_on=True,
+                    media=MediaSnapshot(
+                        state="idle",
+                        artwork_url="https://i.ytimg.com/vi/abcdefghijk/hqdefault.jpg",
+                        artwork_hash="cccc3333dddd4444",
+                    ),
+                ),
+                health=healthy,
+            ),
+            BridgeState(
+                connected=True,
+                device_id="dev-123",
+                state=StateSnapshot(
+                    screen_on=False,
+                    media=MediaSnapshot(state="playing", artwork_hash="cccc3333dddd4444"),
+                ),
+                health=healthy,
+            ),
+            BridgeState(
+                connected=False,
+                device_id="dev-123",
+                state=StateSnapshot(
+                    screen_on=True,
+                    media=MediaSnapshot(state="playing", artwork_hash="cccc3333dddd4444"),
+                ),
+                health=healthy,
+            ),
+        ):
+            coord.data = inactive_state
+            assert entity.media_image_url is None
+            assert entity.media_image_hash is None
+            assert await entity.async_get_media_image() == (None, None)
+    finally:
+        for mod_name in target_modules:
+            sys.modules.pop(mod_name, None)
