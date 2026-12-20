@@ -1,0 +1,34 @@
+# Android / Gradle
+android/.gradle/
+android/local.properties
+android/build/
+android/app/build/
+android/captures/
+android/.idea/
+*.iml
+*.apk
+*.aab
+*.keystore
+*.jks
+*.p12
+
+# Python / Home Assistant tests
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+dist/
+*.egg-info/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+*.swp
+*.log

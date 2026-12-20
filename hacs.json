@@ -1,0 +1,5 @@
+{
+  "name": "Android TV HA Bridge (Custom)",
+  "render_readme": true,
+  "homeassistant": "2024.1.0"
+}

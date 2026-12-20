@@ -1,0 +1,118 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <!-- Network & mDNS discovery permissions -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+
+    <!-- Foreground service (Android 14+ requires typed permission matching foregroundServiceType) -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+
+    <!-- Auto-start after reboot / APK update and foreground service notification -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <!-- Optional fallback for detecting foreground app when an app omits MediaSession.
+         Granted once via ADB: `appops set dev.atvbridge.tv GET_USAGE_STATS allow`. -->
+    <uses-permission
+        android:name="android.permission.PACKAGE_USAGE_STATS"
+        tools:ignore="ProtectedPermissions" />
+
+    <!-- Declare Leanback TV support without excluding non-TV/emulator installs or touchscreens -->
+    <uses-feature
+        android:name="android.software.leanback"
+        android:required="false" />
+    <uses-feature
+        android:name="android.hardware.touchscreen"
+        android:required="false" />
+
+    <application
+        android:name=".BridgeApplication"
+        android:allowBackup="false"
+        android:banner="@drawable/tv_banner"
+        android:icon="@drawable/ic_bridge_notification"
+        android:label="@string/app_name"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.AtvBridge">
+
+        <!-- Main D-pad navigable TV status & pairing screen -->
+        <activity
+            android:name=".ui.MainActivity"
+            android:exported="true"
+            android:launchMode="singleTask">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+                <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- Transparent no-display trampoline activity.
+             If an OEM TV firmware blocks direct background `am start-foreground-service`,
+             ADB can escalate to `am start -n dev.atvbridge.tv/.ui.StartBridgeActivity`.
+             Because it briefly runs in the foreground, Android allows it to start the FGS
+             and immediately call finish(). -->
+        <activity
+            android:name=".ui.StartBridgeActivity"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:noHistory="true"
+            android:taskAffinity=""
+            android:theme="@style/Theme.AtvBridge.Trampoline" />
+
+        <!-- Long-running Foreground Service hosting Ktor HTTPS/WSS server, mDNS, and monitors.
+             exported="false" blocks arbitrary third-party apps from starting/stopping it, while
+             ADB shell (uid 2000) is privileged and can still invoke:
+               am start-foreground-service -n dev.atvbridge.tv/.service.BridgeServerService
+             If an OEM restricts even shell FGS starts from idle/doze, StartBridgeActivity is
+             used as the escalation fallback. -->
+        <service
+            android:name=".service.BridgeServerService"
+            android:exported="false"
+            android:foregroundServiceType="connectedDevice" />
+
+        <!-- Thin passive NotificationListenerService producer.
+             android:permission="BIND_NOTIFICATION_LISTENER_SERVICE" ensures ONLY the Android
+             system process can bind to it; Android 12+ requires exported="true" for services
+             with an intent-filter. -->
+        <service
+            android:name=".listener.MediaNotificationListener"
+            android:exported="true"
+            android:label="@string/nls_label"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
+
+        <!-- Restart the bridge automatically after TV reboot or app update -->
+        <receiver
+            android:name=".receiver.BootReceiver"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
+
+        <!-- Headless pairing trigger for ADB:
+               am broadcast -a dev.atvbridge.tv.ACTION_START_PAIRING -n dev.atvbridge.tv/.receiver.PairingBroadcastReceiver
+             exported="false" prevents untrusted apps from generating PINs, while ADB shell
+             (uid 2000) can still deliver the explicit broadcast. -->
+        <receiver
+            android:name=".receiver.PairingBroadcastReceiver"
+            android:enabled="true"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="dev.atvbridge.tv.ACTION_START_PAIRING" />
+            </intent-filter>
+        </receiver>
+
+    </application>
+
+</manifest>

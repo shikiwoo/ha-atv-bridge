@@ -1,0 +1,248 @@
+"""Unit tests for Home Assistant entities in ha_atv_bridge."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+pytest.importorskip("homeassistant")
+
+from custom_components.ha_atv_bridge.binary_sensor import (  # noqa: E402
+    NotificationListenerBinarySensor,
+)
+from custom_components.ha_atv_bridge.const import (  # noqa: E402
+    CONF_DEVICE_ID,
+    CONF_MODEL,
+    HEALTH_DEGRADED_LISTENER_UNBOUND,
+    HEALTH_DISCONNECTED,
+    HEALTH_HEALTHY,
+)
+from custom_components.ha_atv_bridge.media_player import BridgeMediaPlayer  # noqa: E402
+from custom_components.ha_atv_bridge.models import (  # noqa: E402
+    BridgeState,
+    HealthSnapshot,
+    MediaSnapshot,
+    StateSnapshot,
+    SubsystemStatus,
+)
+from custom_components.ha_atv_bridge.sensor import BridgeHealthSensor  # noqa: E402
+from homeassistant.components.media_player import (  # noqa: E402
+    MediaPlayerEntityFeature,
+    MediaPlayerState,
+)
+
+
+class FakeRecovery:
+    def diagnostic_dict(self) -> dict[str, Any]:
+        return {"state": "idle", "consecutive_failures": 0}
+
+
+class FakeCoordinator:
+    """Minimal coordinator double exposing the attributes used by entities."""
+
+    def __init__(
+        self,
+        data: BridgeState,
+        *,
+        use_audio_fallback: bool = True,
+        treat_buffering_as_playing: bool = True,
+        standby_state: str = "standby",
+    ) -> None:
+        self.data = data
+        self.entry = SimpleNamespace(
+            entry_id="entry-1",
+            data={CONF_DEVICE_ID: "dev-123", CONF_MODEL: "TCL 55C6K"},
+        )
+        self.use_audio_fallback = use_audio_fallback
+        self.treat_buffering_as_playing = treat_buffering_as_playing
+        self.standby_state = standby_state
+        self.recovery = FakeRecovery()
+        self.sent_commands: list[str] = []
+        self.last_update_success = True
+
+    @property
+    def derived_health(self) -> str:
+        return self.data.derived_health()
+
+    async def async_send_command(self, action: str) -> None:
+        self.sent_commands.append(action)
+
+
+def _healthy_health() -> HealthSnapshot:
+    return HealthSnapshot(
+        overall="healthy",
+        uptime_s=120,
+        subsystems=SubsystemStatus(
+            notification_listener="bound",
+            usage_stats="granted",
+            audio_monitor="active",
+        ),
+        active_sessions=1,
+        last_listener_bind_ts=1766216225000,
+    )
+
+
+def _unbound_health() -> HealthSnapshot:
+    return HealthSnapshot(
+        overall="degraded",
+        uptime_s=120,
+        subsystems=SubsystemStatus(
+            notification_listener="enabled_unbound",
+            usage_stats="granted",
+            audio_monitor="active",
+        ),
+        active_sessions=0,
+        last_listener_bind_ts=1766216225000,
+    )
+
+
+def test_media_player_unavailable_strictly_when_disconnected() -> None:
+    connected_state = BridgeState(
+        connected=True,
+        device_id="dev-123",
+        model="TCL 55C6K",
+        state=StateSnapshot(screen_on=True, media=MediaSnapshot(state="playing")),
+        health=_healthy_health(),
+    )
+    mp = BridgeMediaPlayer(FakeCoordinator(connected_state))
+    assert mp.available is True
+    assert mp.state == MediaPlayerState.PLAYING
+
+    disconnected_state = BridgeState(
+        connected=False,
+        device_id="dev-123",
+        model="TCL 55C6K",
+        state=StateSnapshot(screen_on=True, media=MediaSnapshot(state="playing")),
+        health=_healthy_health(),
+    )
+    mp_off = BridgeMediaPlayer(FakeCoordinator(disconnected_state))
+    assert mp_off.available is False
+    assert mp_off.state is None
+
+
+def test_media_player_buffering_mapping() -> None:
+    data = BridgeState(
+        connected=True,
+        device_id="dev-123",
+        state=StateSnapshot(screen_on=True, media=MediaSnapshot(state="buffering")),
+        health=_healthy_health(),
+    )
+    mp_as_playing = BridgeMediaPlayer(
+        FakeCoordinator(data, treat_buffering_as_playing=True)
+    )
+    assert mp_as_playing.state == MediaPlayerState.PLAYING
+
+    mp_as_buffering = BridgeMediaPlayer(
+        FakeCoordinator(data, treat_buffering_as_playing=False)
+    )
+    assert mp_as_buffering.state == MediaPlayerState.BUFFERING
+
+
+def test_media_player_screen_off_standby_vs_off() -> None:
+    data = BridgeState(
+        connected=True,
+        device_id="dev-123",
+        state=StateSnapshot(screen_on=False, media=MediaSnapshot(state="stopped")),
+        health=_healthy_health(),
+    )
+    mp_standby = BridgeMediaPlayer(FakeCoordinator(data, standby_state="standby"))
+    assert mp_standby.state == MediaPlayerState.STANDBY
+    assert mp_standby.extra_state_attributes["state_source"] == "power"
+
+    mp_off = BridgeMediaPlayer(FakeCoordinator(data, standby_state="off"))
+    assert mp_off.state == MediaPlayerState.OFF
+
+
+def test_media_player_audio_fallback_when_listener_unbound() -> None:
+    data = BridgeState(
+        connected=True,
+        device_id="dev-123",
+        state=StateSnapshot(
+            screen_on=True,
+            audio_active=True,
+            audio_usage="media",
+            foreground_app="com.netflix.ninja",
+            media=MediaSnapshot(state="idle"),
+        ),
+        health=_unbound_health(),
+    )
+    mp_fallback = BridgeMediaPlayer(FakeCoordinator(data, use_audio_fallback=True))
+    assert mp_fallback.state == MediaPlayerState.PLAYING
+    assert mp_fallback.extra_state_attributes["state_source"] == "audio_fallback"
+    assert mp_fallback.app_id == "com.netflix.ninja"
+
+    mp_no_fallback = BridgeMediaPlayer(FakeCoordinator(data, use_audio_fallback=False))
+    assert mp_no_fallback.state == MediaPlayerState.IDLE
+    assert mp_no_fallback.extra_state_attributes["state_source"] == "media_session"
+
+
+async def test_media_player_supported_features_and_commands() -> None:
+    data = BridgeState(
+        connected=True,
+        device_id="dev-123",
+        state=StateSnapshot(
+            screen_on=True,
+            media=MediaSnapshot(
+                state="playing",
+                supported_actions=["play", "pause", "next"],
+            ),
+        ),
+        health=_healthy_health(),
+    )
+    coord = FakeCoordinator(data)
+    mp = BridgeMediaPlayer(coord)
+    features = mp.supported_features
+    assert features & MediaPlayerEntityFeature.PLAY
+    assert features & MediaPlayerEntityFeature.PAUSE
+    assert features & MediaPlayerEntityFeature.NEXT_TRACK
+    assert not (features & MediaPlayerEntityFeature.PREVIOUS_TRACK)
+
+    await mp.async_media_pause()
+    await mp.async_media_next_track()
+    assert coord.sent_commands == ["pause", "next"]
+
+
+def test_health_sensor_stays_available_when_disconnected() -> None:
+    disconnected = BridgeState(connected=False, device_id="dev-123", health=None)
+    sensor = BridgeHealthSensor(FakeCoordinator(disconnected))
+    assert sensor.available is True
+    assert sensor.native_value == HEALTH_DISCONNECTED
+    assert sensor.extra_state_attributes["connected"] is False
+
+    unbound = BridgeState(
+        connected=True, device_id="dev-123", health=_unbound_health()
+    )
+    sensor_unbound = BridgeHealthSensor(FakeCoordinator(unbound))
+    assert sensor_unbound.available is True
+    assert sensor_unbound.native_value == HEALTH_DEGRADED_LISTENER_UNBOUND
+
+    healthy = BridgeState(
+        connected=True, device_id="dev-123", health=_healthy_health()
+    )
+    sensor_healthy = BridgeHealthSensor(FakeCoordinator(healthy))
+    assert sensor_healthy.available is True
+    assert sensor_healthy.native_value == HEALTH_HEALTHY
+
+
+def test_notification_listener_binary_sensor() -> None:
+    bound = BridgeState(connected=True, device_id="dev-123", health=_healthy_health())
+    bs_bound = NotificationListenerBinarySensor(FakeCoordinator(bound))
+    assert bs_bound.available is True
+    assert bs_bound.is_on is True
+    assert bs_bound.extra_state_attributes["status"] == "bound"
+
+    unbound = BridgeState(
+        connected=True, device_id="dev-123", health=_unbound_health()
+    )
+    bs_unbound = NotificationListenerBinarySensor(FakeCoordinator(unbound))
+    assert bs_unbound.available is True
+    assert bs_unbound.is_on is False
+    assert bs_unbound.extra_state_attributes["status"] == "enabled_unbound"
+
+    disconnected = BridgeState(
+        connected=False, device_id="dev-123", health=_healthy_health()
+    )
+    bs_off = NotificationListenerBinarySensor(FakeCoordinator(disconnected))
+    assert bs_off.available is False

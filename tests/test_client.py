@@ -1,0 +1,500 @@
+"""Integration tests for client.py against a local aiohttp HTTPS+WSS server."""
+
+from __future__ import annotations
+
+import asyncio
+import copy
+import ssl
+import time
+from typing import Any
+
+import pytest
+from aiohttp import web
+from custom_components.ha_atv_bridge.client import (
+    BridgeCertMismatchError,
+    BridgePairError,
+    BridgeRateLimitError,
+    BridgeWsClient,
+    async_fetch_info,
+    async_pair,
+)
+from custom_components.ha_atv_bridge.const import WS_CLOSE_TOKEN_REVOKED
+from custom_components.ha_atv_bridge.models import (
+    HealthSnapshot,
+    HelloPayload,
+    StateSnapshot,
+)
+
+VALID_PIN = "482910"
+RATE_LIMITED_PIN = "999999"
+VALID_TOKEN = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+
+
+class MockBridgeServer:
+    """Configurable local HTTPS+WSS mock implementing wire protocol v1."""
+
+    def __init__(
+        self,
+        ssl_ctx: ssl.SSLContext,
+        cert_fp: str,
+        vectors: dict[str, Any],
+    ) -> None:
+        self.ssl_ctx = ssl_ctx
+        self.cert_fp = cert_fp
+        self.vectors = vectors
+
+        self.respond_to_ping = True
+        self.close_with_revoked = False
+        self.drop_first_ws = False
+        self.ws_connections = 0
+        self.seen_auth_headers: list[str | None] = []
+        self.seen_query_strings: list[str] = []
+        self.seen_pings: list[str] = []
+        self.seen_commands: list[dict[str, Any]] = []
+        self.push_state_on_connect: dict[str, Any] | None = None
+        self.push_health_on_connect: dict[str, Any] | None = None
+
+        self._runner: web.AppRunner | None = None
+        self.host = "127.0.0.1"
+        self.port = 0
+
+    async def start(self) -> None:
+        app = web.Application()
+        app.router.add_get("/api/v1/info", self._handle_info)
+        app.router.add_post("/api/v1/pair", self._handle_pair)
+        app.router.add_get("/api/v1/ws", self._handle_ws)
+
+        self._runner = web.AppRunner(app)
+        await self._runner.setup()
+        site = web.TCPSite(self._runner, self.host, 0, ssl_context=self.ssl_ctx)
+        await site.start()
+        assert site._server is not None
+        self.port = site._server.sockets[0].getsockname()[1]
+
+    async def stop(self) -> None:
+        if self._runner is not None:
+            await self._runner.cleanup()
+            self._runner = None
+
+    async def _handle_info(self, request: web.Request) -> web.Response:
+        payload = copy.deepcopy(self.vectors["info"])
+        payload["cert_fp"] = self.cert_fp
+        return web.json_response(payload)
+
+    async def _handle_pair(self, request: web.Request) -> web.Response:
+        body = await request.json()
+        pin = body.get("pin")
+        if pin == RATE_LIMITED_PIN:
+            return web.json_response(
+                {"error": "rate_limited", "message": "Too many failed attempts"},
+                status=429,
+            )
+        if pin != VALID_PIN:
+            return web.json_response(
+                {"error": "invalid_pin", "message": "PIN invalid or expired"},
+                status=401,
+            )
+        payload = copy.deepcopy(self.vectors["pair_response"])
+        payload["token"] = VALID_TOKEN
+        payload["cert_fp"] = self.cert_fp
+        return web.json_response(payload)
+
+    async def _handle_ws(self, request: web.Request) -> web.StreamResponse:
+        auth_header = request.headers.get("Authorization")
+        self.seen_auth_headers.append(auth_header)
+        self.seen_query_strings.append(request.query_string)
+
+        if auth_header != f"Bearer {VALID_TOKEN}":
+            return web.json_response({"error": "unauthorized"}, status=401)
+
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        self.ws_connections += 1
+
+        if self.drop_first_ws and self.ws_connections == 1:
+            await ws.close()
+            return ws
+
+        if self.close_with_revoked:
+            await ws.close(code=WS_CLOSE_TOKEN_REVOKED, message=b"token_revoked")
+            return ws
+
+        await ws.send_json(self.vectors["hello"])
+
+        if self.push_state_on_connect is not None:
+            await ws.send_json(self.push_state_on_connect)
+        if self.push_health_on_connect is not None:
+            await ws.send_json(self.push_health_on_connect)
+
+        async for msg in ws:
+            if msg.type != web.WSMsgType.TEXT:
+                continue
+            envelope = msg.json()
+            msg_type = envelope.get("type")
+            payload = envelope.get("payload", {})
+            if msg_type == "ping":
+                ping_id = payload.get("id", "")
+                self.seen_pings.append(ping_id)
+                if self.respond_to_ping:
+                    await ws.send_json(
+                        {
+                            "v": 1,
+                            "type": "pong",
+                            "seq": 99,
+                            "ts": int(time.time() * 1000),
+                            "payload": {"id": ping_id},
+                        }
+                    )
+            elif msg_type == "command":
+                self.seen_commands.append(payload)
+                await ws.send_json(
+                    {
+                        "v": 1,
+                        "type": "ack",
+                        "seq": 100,
+                        "ts": int(time.time() * 1000),
+                        "payload": {
+                            "cmd_id": payload.get("cmd_id"),
+                            "ok": True,
+                            "error_code": None,
+                            "message": None,
+                        },
+                    }
+                )
+
+        return ws
+
+
+@pytest.fixture
+async def mock_bridge(
+    tls_cert_and_fp: tuple[ssl.SSLContext, str],
+    v1_vectors: dict[str, Any],
+) -> Any:
+    ssl_ctx, cert_fp = tls_cert_and_fp
+    server = MockBridgeServer(ssl_ctx, cert_fp, v1_vectors)
+    await server.start()
+    try:
+        yield server
+    finally:
+        await server.stop()
+
+
+async def test_fetch_info_returns_expected_payload_and_fp(
+    mock_bridge: MockBridgeServer,
+) -> None:
+    info = await async_fetch_info(mock_bridge.host, mock_bridge.port)
+    assert info.device_id == "c8f1a2b3-4d5e-6f70-8192-a3b4c5d6e7f8"
+    assert info.model == "TCL 55C6K"
+    assert info.proto_min == 1
+    assert info.proto_max == 1
+    assert info.cert_fp == mock_bridge.cert_fp
+
+
+async def test_pair_happy_path(mock_bridge: MockBridgeServer) -> None:
+    resp = await async_pair(
+        mock_bridge.host,
+        mock_bridge.port,
+        pin=VALID_PIN,
+        ha_instance_id="ha-main-01",
+        client_name="Home Assistant",
+        expected_fp=mock_bridge.cert_fp,
+    )
+    assert resp.token == VALID_TOKEN
+    assert resp.device_id == "c8f1a2b3-4d5e-6f70-8192-a3b4c5d6e7f8"
+    assert resp.cert_fp == mock_bridge.cert_fp
+
+
+async def test_pair_invalid_pin_raises_pair_error(mock_bridge: MockBridgeServer) -> None:
+    with pytest.raises(BridgePairError):
+        await async_pair(
+            mock_bridge.host,
+            mock_bridge.port,
+            pin="000000",
+            ha_instance_id="ha-main-01",
+            expected_fp=mock_bridge.cert_fp,
+        )
+
+
+async def test_pair_rate_limit_raises_rate_limit_error(
+    mock_bridge: MockBridgeServer,
+) -> None:
+    with pytest.raises(BridgeRateLimitError):
+        await async_pair(
+            mock_bridge.host,
+            mock_bridge.port,
+            pin=RATE_LIMITED_PIN,
+            ha_instance_id="ha-main-01",
+            expected_fp=mock_bridge.cert_fp,
+        )
+
+
+async def test_pair_wrong_cert_fp_raises_cert_mismatch(
+    mock_bridge: MockBridgeServer,
+    alt_tls_cert_and_fp: tuple[ssl.SSLContext, str],
+) -> None:
+    _, wrong_fp = alt_tls_cert_and_fp
+    assert wrong_fp != mock_bridge.cert_fp
+    with pytest.raises(BridgeCertMismatchError):
+        await async_pair(
+            mock_bridge.host,
+            mock_bridge.port,
+            pin=VALID_PIN,
+            ha_instance_id="ha-main-01",
+            expected_fp=wrong_fp,
+        )
+
+
+async def test_ws_wrong_pinned_cert_fp_raises_cert_mismatch(
+    mock_bridge: MockBridgeServer,
+    alt_tls_cert_and_fp: tuple[ssl.SSLContext, str],
+) -> None:
+    _, wrong_fp = alt_tls_cert_and_fp
+    client = BridgeWsClient(
+        host=mock_bridge.host,
+        port=mock_bridge.port,
+        token=VALID_TOKEN,
+        cert_fp=wrong_fp,
+        on_hello=lambda _: None,
+        on_state=lambda _: None,
+        on_health=lambda _: None,
+        on_disconnect=lambda _: None,
+        on_auth_error=lambda _: None,
+    )
+    try:
+        with pytest.raises(BridgeCertMismatchError):
+            await client.async_connect_once()
+    finally:
+        await client.async_stop()
+
+
+async def test_ws_wrong_cert_fp_invokes_callback(
+    mock_bridge: MockBridgeServer,
+    alt_tls_cert_and_fp: tuple[ssl.SSLContext, str],
+) -> None:
+    _, wrong_fp = alt_tls_cert_and_fp
+    mismatches: list[BridgeCertMismatchError] = []
+    client = BridgeWsClient(
+        host=mock_bridge.host,
+        port=mock_bridge.port,
+        token=VALID_TOKEN,
+        cert_fp=wrong_fp,
+        on_hello=lambda _: None,
+        on_state=lambda _: None,
+        on_health=lambda _: None,
+        on_disconnect=lambda _: None,
+        on_auth_error=lambda _: None,
+        on_cert_mismatch=mismatches.append,
+    )
+    try:
+        established = await client.async_connect_once()
+        assert established is False
+        assert len(mismatches) == 1
+        assert isinstance(mismatches[0], BridgeCertMismatchError)
+    finally:
+        await client.async_stop()
+
+
+async def test_ws_bearer_auth_hello_state_health_command_and_ping_pong(
+    mock_bridge: MockBridgeServer,
+) -> None:
+    mock_bridge.push_state_on_connect = mock_bridge.vectors["state_update_playing"]
+    mock_bridge.push_health_on_connect = mock_bridge.vectors["health_update_healthy"]
+
+    hellos: list[HelloPayload] = []
+    states: list[StateSnapshot] = []
+    healths: list[HealthSnapshot] = []
+    disconnects: list[str] = []
+    auth_errors: list[str] = []
+
+    hello_event = asyncio.Event()
+    state_event = asyncio.Event()
+    health_event = asyncio.Event()
+
+    async def on_hello(h: HelloPayload) -> None:
+        hellos.append(h)
+        hello_event.set()
+
+    async def on_state(s: StateSnapshot) -> None:
+        states.append(s)
+        state_event.set()
+
+    async def on_health(h: HealthSnapshot) -> None:
+        healths.append(h)
+        health_event.set()
+
+    client = BridgeWsClient(
+        host=mock_bridge.host,
+        port=mock_bridge.port,
+        token=VALID_TOKEN,
+        cert_fp=mock_bridge.cert_fp,
+        on_hello=on_hello,
+        on_state=on_state,
+        on_health=on_health,
+        on_disconnect=disconnects.append,
+        on_auth_error=auth_errors.append,
+        ping_interval=0.1,
+        pong_timeout=0.5,
+    )
+    client.start()
+    try:
+        await asyncio.wait_for(hello_event.wait(), timeout=2.0)
+        await asyncio.wait_for(state_event.wait(), timeout=2.0)
+        await asyncio.wait_for(health_event.wait(), timeout=2.0)
+
+        assert mock_bridge.seen_auth_headers == [f"Bearer {VALID_TOKEN}"]
+        assert mock_bridge.seen_query_strings == [""]
+        assert hellos[0].model == "TCL 55C6K"
+        assert states[0].media.state == "playing"
+        assert healths[0].overall == "healthy"
+
+        ack = await client.async_send_command("play_pause", cmd_id="cmd-test-1")
+        assert ack is not None
+        assert ack["ok"] is True
+        assert ack["cmd_id"] == "cmd-test-1"
+        assert mock_bridge.seen_commands == [
+            {"cmd_id": "cmd-test-1", "action": "play_pause"}
+        ]
+
+        # Wait briefly to confirm at least one ping/pong cycle succeeded without disconnect.
+        await asyncio.sleep(0.35)
+        assert len(mock_bridge.seen_pings) >= 1
+        assert disconnects == []
+        assert auth_errors == []
+    finally:
+        await client.async_stop()
+
+
+async def test_ws_unauthorized_triggers_on_auth_error(
+    mock_bridge: MockBridgeServer,
+) -> None:
+    auth_errors: list[str] = []
+    auth_event = asyncio.Event()
+
+    def on_auth_error(reason: str) -> None:
+        auth_errors.append(reason)
+        auth_event.set()
+
+    client = BridgeWsClient(
+        host=mock_bridge.host,
+        port=mock_bridge.port,
+        token="wrong-token",
+        cert_fp=mock_bridge.cert_fp,
+        on_hello=lambda _: None,
+        on_state=lambda _: None,
+        on_health=lambda _: None,
+        on_disconnect=lambda _: None,
+        on_auth_error=on_auth_error,
+        backoff_schedule=(0.05,),
+    )
+    client.start()
+    try:
+        await asyncio.wait_for(auth_event.wait(), timeout=2.0)
+        assert auth_errors == ["unauthorized"]
+        await asyncio.sleep(0.15)
+        # Terminal auth error must stop reconnect attempts.
+        assert len(mock_bridge.seen_auth_headers) == 1
+    finally:
+        await client.async_stop()
+
+
+async def test_ws_token_revoked_close_code_triggers_on_auth_error(
+    mock_bridge: MockBridgeServer,
+) -> None:
+    mock_bridge.close_with_revoked = True
+    auth_errors: list[str] = []
+    auth_event = asyncio.Event()
+
+    def on_auth_error(reason: str) -> None:
+        auth_errors.append(reason)
+        auth_event.set()
+
+    client = BridgeWsClient(
+        host=mock_bridge.host,
+        port=mock_bridge.port,
+        token=VALID_TOKEN,
+        cert_fp=mock_bridge.cert_fp,
+        on_hello=lambda _: None,
+        on_state=lambda _: None,
+        on_health=lambda _: None,
+        on_disconnect=lambda _: None,
+        on_auth_error=on_auth_error,
+    )
+    client.start()
+    try:
+        await asyncio.wait_for(auth_event.wait(), timeout=2.0)
+        assert auth_errors == ["token_revoked"]
+    finally:
+        await client.async_stop()
+
+
+async def test_ws_ping_timeout_detects_dead_server(
+    mock_bridge: MockBridgeServer,
+) -> None:
+    mock_bridge.respond_to_ping = False
+    disconnects: list[str] = []
+    disconnect_event = asyncio.Event()
+
+    def on_disconnect(reason: str) -> None:
+        disconnects.append(reason)
+        disconnect_event.set()
+
+    client = BridgeWsClient(
+        host=mock_bridge.host,
+        port=mock_bridge.port,
+        token=VALID_TOKEN,
+        cert_fp=mock_bridge.cert_fp,
+        on_hello=lambda _: None,
+        on_state=lambda _: None,
+        on_health=lambda _: None,
+        on_disconnect=on_disconnect,
+        on_auth_error=lambda _: None,
+        ping_interval=0.1,
+        pong_timeout=0.15,
+        backoff_schedule=(1.0,),
+    )
+    start = time.monotonic()
+    client.start()
+    try:
+        await asyncio.wait_for(disconnect_event.wait(), timeout=2.0)
+        elapsed = time.monotonic() - start
+        assert len(mock_bridge.seen_pings) >= 1
+        assert len(disconnects) == 1
+        assert elapsed < 1.5
+    finally:
+        await client.async_stop()
+
+
+async def test_ws_reconnects_with_backoff(mock_bridge: MockBridgeServer) -> None:
+    mock_bridge.drop_first_ws = True
+    timestamps: list[float] = []
+    hello_event = asyncio.Event()
+
+    def on_disconnect(_: str) -> None:
+        timestamps.append(time.monotonic())
+
+    def on_hello(_: HelloPayload) -> None:
+        timestamps.append(time.monotonic())
+        hello_event.set()
+
+    client = BridgeWsClient(
+        host=mock_bridge.host,
+        port=mock_bridge.port,
+        token=VALID_TOKEN,
+        cert_fp=mock_bridge.cert_fp,
+        on_hello=on_hello,
+        on_state=lambda _: None,
+        on_health=lambda _: None,
+        on_disconnect=on_disconnect,
+        on_auth_error=lambda _: None,
+        ping_interval=5.0,
+        pong_timeout=2.0,
+        backoff_schedule=(0.15, 0.3),
+    )
+    client.start()
+    try:
+        await asyncio.wait_for(hello_event.wait(), timeout=2.0)
+        assert mock_bridge.ws_connections >= 2
+        assert len(timestamps) >= 2
+        assert timestamps[1] - timestamps[0] >= 0.12
+    finally:
+        await client.async_stop()

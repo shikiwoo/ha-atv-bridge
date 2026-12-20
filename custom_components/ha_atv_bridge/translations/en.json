@@ -1,0 +1,87 @@
+{
+  "config": {
+    "flow_title": "{name}",
+    "step": {
+      "user": {
+        "title": "Connect to Android TV HA Bridge",
+        "description": "Enter the IP address and port of your Android TV running the HA Bridge app.",
+        "data": {
+          "host": "Host / IP address",
+          "port": "Port"
+        }
+      },
+      "pair": {
+        "title": "Pair with {model}",
+        "description": "Enter the 6-digit pairing PIN displayed on {model} ({host}).",
+        "data": {
+          "pin": "Pairing PIN"
+        }
+      },
+      "reauth_confirm": {
+        "title": "Re-authenticate with {model}",
+        "description": "The saved token or TLS certificate changed for {model} ({host}). Open pairing on the TV and enter the new 6-digit PIN.",
+        "data": {
+          "pin": "Pairing PIN"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Unable to connect to the TV bridge.",
+      "invalid_pin": "Invalid, expired, or malformed 6-digit PIN.",
+      "rate_limited": "Too many failed pairing attempts. Wait 60 seconds and try again.",
+      "cert_mismatch": "TLS certificate fingerprint did not match the expected value.",
+      "unsupported_protocol": "The TV bridge app uses an unsupported protocol version.",
+      "unknown": "Unexpected error occurred."
+    },
+    "abort": {
+      "already_configured": "This Android TV is already configured.",
+      "cannot_connect": "Unable to connect to the discovered TV bridge.",
+      "cert_mismatch": "Discovered TLS certificate fingerprint does not match the device announcement.",
+      "unsupported_protocol": "The TV bridge app uses an unsupported protocol version.",
+      "reauth_successful": "Re-authentication succeeded."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Android TV HA Bridge Options",
+        "data": {
+          "adb_entity_id": "Android Debug Bridge (androidtv) entity for auto-recovery",
+          "auto_recovery_enabled": "Enable automatic ADB recovery",
+          "recovery_grace_seconds": "Disconnect grace period before recovery (seconds)",
+          "use_audio_fallback": "Use audio playback fallback when NotificationListener is unbound",
+          "treat_buffering_as_playing": "Report buffering state as playing",
+          "standby_state": "Media player state when screen is off"
+        }
+      }
+    }
+  },
+  "entity": {
+    "sensor": {
+      "bridge_health": {
+        "name": "Bridge health",
+        "state": {
+          "healthy": "Healthy",
+          "degraded_listener_unbound": "Degraded (listener unbound)",
+          "degraded_listener_disabled": "Degraded (listener disabled)",
+          "disconnected": "Disconnected",
+          "recovering": "Recovering",
+          "auth_failed": "Authentication failed"
+        }
+      }
+    },
+    "binary_sensor": {
+      "notification_listener": {
+        "name": "Notification listener"
+      }
+    },
+    "button": {
+      "recover_bridge": {
+        "name": "Recover bridge"
+      },
+      "rebind_listener": {
+        "name": "Rebind notification listener"
+      }
+    }
+  }
+}

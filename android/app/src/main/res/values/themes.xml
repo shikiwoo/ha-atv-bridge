@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.AtvBridge" parent="Theme.AppCompat.NoActionBar">
+        <item name="android:windowBackground">#0F1419</item>
+        <item name="android:colorBackground">#0F1419</item>
+        <item name="colorPrimary">#3B82F6</item>
+        <item name="colorAccent">#38BDF8</item>
+        <item name="android:textColorPrimary">#F1F5F9</item>
+        <item name="android:textColorSecondary">#94A3B8</item>
+    </style>
+
+    <!-- Invisible trampoline theme used by StartBridgeActivity so no black flash appears on TV -->
+    <style name="Theme.AtvBridge.Trampoline" parent="@android:style/Theme.NoDisplay">
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:backgroundDimEnabled">false</item>
+    </style>
+</resources>

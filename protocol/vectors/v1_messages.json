@@ -1,0 +1,241 @@
+{
+  "info": {
+    "device_id": "c8f1a2b3-4d5e-6f70-8192-a3b4c5d6e7f8",
+    "model": "TCL 55C6K",
+    "app_version": "0.1.0",
+    "proto_min": 1,
+    "proto_max": 1,
+    "paired": false,
+    "cert_fp": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  },
+  "pair_request": {
+    "pin": "482910",
+    "ha_instance_id": "ha-main-01",
+    "client_name": "Home Assistant"
+  },
+  "pair_response": {
+    "token": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+    "device_id": "c8f1a2b3-4d5e-6f70-8192-a3b4c5d6e7f8",
+    "model": "TCL 55C6K",
+    "app_version": "0.1.0",
+    "proto_version": 1,
+    "cert_fp": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  },
+  "hello": {
+    "v": 1,
+    "type": "hello",
+    "seq": 1,
+    "ts": 1766216341000,
+    "payload": {
+      "proto_version": 1,
+      "proto_min": 1,
+      "proto_max": 1,
+      "app_version": "0.1.0",
+      "device_id": "c8f1a2b3-4d5e-6f70-8192-a3b4c5d6e7f8",
+      "model": "TCL 55C6K",
+      "android_sdk": 34,
+      "capabilities": [
+        "media_session",
+        "audio_monitor",
+        "power_monitor",
+        "transport_controls"
+      ],
+      "state": {
+        "screen_on": true,
+        "audio_active": false,
+        "audio_usage": null,
+        "foreground_app": "com.google.android.apps.tv.launcherx",
+        "media": {
+          "state": "idle",
+          "app_id": null,
+          "app_name": null,
+          "title": null,
+          "subtitle": null,
+          "artist": null,
+          "album": null,
+          "content_type": "unknown",
+          "duration_ms": null,
+          "position_ms": null,
+          "position_ts": null,
+          "playback_speed": 0.0,
+          "supported_actions": []
+        }
+      },
+      "health": {
+        "overall": "healthy",
+        "uptime_s": 120,
+        "subsystems": {
+          "notification_listener": "bound",
+          "usage_stats": "granted",
+          "audio_monitor": "active"
+        },
+        "active_sessions": 0,
+        "last_listener_bind_ts": 1766216225000,
+        "last_error": null
+      }
+    }
+  },
+  "state_update_playing": {
+    "v": 1,
+    "type": "state_update",
+    "seq": 2,
+    "ts": 1766216350000,
+    "payload": {
+      "screen_on": true,
+      "audio_active": true,
+      "audio_usage": "media",
+      "foreground_app": "com.google.android.youtube.tv",
+      "media": {
+        "state": "playing",
+        "app_id": "com.google.android.youtube.tv",
+        "app_name": "YouTube",
+        "title": "Sample Video Title",
+        "subtitle": null,
+        "artist": "Sample Channel",
+        "album": null,
+        "content_type": "video",
+        "duration_ms": 600000,
+        "position_ms": 42000,
+        "position_ts": 1766216350000,
+        "playback_speed": 1.0,
+        "supported_actions": [
+          "play",
+          "pause",
+          "stop",
+          "next",
+          "previous"
+        ]
+      }
+    }
+  },
+  "state_update_degraded_audio_fallback": {
+    "v": 1,
+    "type": "state_update",
+    "seq": 3,
+    "ts": 1766216360000,
+    "payload": {
+      "screen_on": true,
+      "audio_active": true,
+      "audio_usage": "media",
+      "foreground_app": "com.netflix.ninja",
+      "media": {
+        "state": "idle",
+        "app_id": null,
+        "app_name": null,
+        "title": null,
+        "subtitle": null,
+        "artist": null,
+        "album": null,
+        "content_type": "unknown",
+        "duration_ms": null,
+        "position_ms": null,
+        "position_ts": null,
+        "playback_speed": 0.0,
+        "supported_actions": []
+      }
+    }
+  },
+  "state_update_standby": {
+    "v": 1,
+    "type": "state_update",
+    "seq": 4,
+    "ts": 1766216400000,
+    "payload": {
+      "screen_on": false,
+      "audio_active": false,
+      "audio_usage": null,
+      "foreground_app": null,
+      "media": {
+        "state": "stopped",
+        "app_id": "com.netflix.ninja",
+        "app_name": "Netflix",
+        "title": null,
+        "subtitle": null,
+        "artist": null,
+        "album": null,
+        "content_type": "video",
+        "duration_ms": null,
+        "position_ms": null,
+        "position_ts": null,
+        "playback_speed": 0.0,
+        "supported_actions": []
+      }
+    }
+  },
+  "health_update_healthy": {
+    "v": 1,
+    "type": "health_update",
+    "seq": 5,
+    "ts": 1766216401000,
+    "payload": {
+      "overall": "healthy",
+      "uptime_s": 180,
+      "subsystems": {
+        "notification_listener": "bound",
+        "usage_stats": "granted",
+        "audio_monitor": "active"
+      },
+      "active_sessions": 1,
+      "last_listener_bind_ts": 1766216225000,
+      "last_error": null
+    }
+  },
+  "health_update_degraded_unbound": {
+    "v": 1,
+    "type": "health_update",
+    "seq": 6,
+    "ts": 1766216420000,
+    "payload": {
+      "overall": "degraded",
+      "uptime_s": 199,
+      "subsystems": {
+        "notification_listener": "enabled_unbound",
+        "usage_stats": "granted",
+        "audio_monitor": "active"
+      },
+      "active_sessions": 0,
+      "last_listener_bind_ts": 1766216225000,
+      "last_error": "NotificationListenerService unbound by system"
+    }
+  },
+  "ping": {
+    "v": 1,
+    "type": "ping",
+    "seq": 1,
+    "ts": 1766216425000,
+    "payload": {
+      "id": "ping-1"
+    }
+  },
+  "pong": {
+    "v": 1,
+    "type": "pong",
+    "seq": 7,
+    "ts": 1766216425010,
+    "payload": {
+      "id": "ping-1"
+    }
+  },
+  "command_play_pause": {
+    "v": 1,
+    "type": "command",
+    "seq": 2,
+    "ts": 1766216430000,
+    "payload": {
+      "cmd_id": "cmd-1",
+      "action": "play_pause"
+    }
+  },
+  "ack": {
+    "v": 1,
+    "type": "ack",
+    "seq": 8,
+    "ts": 1766216430025,
+    "payload": {
+      "cmd_id": "cmd-1",
+      "ok": true,
+      "error_code": null,
+      "message": null
+    }
+  }
+}

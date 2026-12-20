@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">HA ATV Bridge</string>
+    <string name="app_subtitle">Local HTTPS + WebSocket bridge for Home Assistant</string>
+    <string name="nls_label">HA ATV Bridge Media Listener</string>
+
+    <string name="notification_channel_name">Bridge Service</string>
+    <string name="notification_channel_description">Keeps the local Home Assistant Android TV bridge server running.</string>
+    <string name="notification_title">HA ATV Bridge running</string>
+    <string name="notification_text">Listening for Home Assistant on port %1$d</string>
+
+    <string name="label_endpoint">Endpoint</string>
+    <string name="label_fingerprint">TLS Cert Fingerprint</string>
+    <string name="label_paired_status">Paired Clients</string>
+    <string name="label_health">Subsystem Health</string>
+    <string name="label_server">Server</string>
+    <string name="label_listener">Media Listener</string>
+    <string name="label_audio">Audio Monitor</string>
+    <string name="label_usage">Usage Stats</string>
+    <string name="label_media_now">Active Media</string>
+
+    <string name="btn_start_pairing">Start Pairing</string>
+    <string name="btn_revoke_tokens">Revoke All Tokens</string>
+    <string name="pin_idle_hint">Press "Start Pairing" to display a 6-digit PIN (valid 3 minutes).</string>
+    <string name="pin_active_format">PIN: %1$s   (expires in %2$ds)</string>
+    <string name="pin_locked_format">Locked out — retry in %1$ds</string>
+    <string name="tokens_revoked_toast">All paired tokens revoked</string>
+
+    <string name="grant_tips_title">One-time ADB setup (if any badge is not green):</string>
+    <string name="grant_tips_body">cmd notification allow_listener dev.atvbridge.tv/dev.atvbridge.tv.listener.MediaNotificationListener\nappops set dev.atvbridge.tv GET_USAGE_STATS allow\ndumpsys deviceidle whitelist +dev.atvbridge.tv</string>
+</resources>
