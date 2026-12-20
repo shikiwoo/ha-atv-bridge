@@ -12,7 +12,6 @@ from typing import Any
 
 from .const import (
     ADB_CMD_REBIND_LISTENER,
-    ADB_CMD_START_FGS,
     ADB_CMD_START_TRAMPOLINE,
     DEFAULT_LISTENER_GRACE_SECONDS,
     DEFAULT_RECOVERY_GRACE_SECONDS,
@@ -227,11 +226,10 @@ class AdbRecoveryManager:
             self._set_state(RECOVERY_IDLE)
             return
 
-        cmd = (
-            ADB_CMD_START_FGS
-            if self._server_attempts == 0
-            else ADB_CMD_START_TRAMPOLINE
-        )
+        # BridgeServerService is android:exported="false", so ADB shell (uid 2000)
+        # cannot invoke `am start-foreground-service` directly on Android 14+.
+        # Always start via the exported StartBridgeActivity trampoline.
+        cmd = ADB_CMD_START_TRAMPOLINE
         self._server_attempts += 1
         self._set_state(RECOVERY_RECOVERING)
         await self._call_adb(cmd)
@@ -354,7 +352,7 @@ class AdbRecoveryManager:
         self._cancel_active_task()
         self._set_state(RECOVERY_RECOVERING)
 
-        ok_fgs = await self._call_adb(ADB_CMD_START_FGS)
+        ok_start = await self._call_adb(ADB_CMD_START_TRAMPOLINE)
         ok_nls = await self._call_adb(ADB_CMD_REBIND_LISTENER)
         self._set_state(RECOVERY_IDLE)
-        return ok_fgs and ok_nls
+        return ok_start and ok_nls

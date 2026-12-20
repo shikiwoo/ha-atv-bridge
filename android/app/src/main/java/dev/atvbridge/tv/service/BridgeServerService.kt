@@ -8,6 +8,7 @@ import android.app.Service
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
@@ -30,11 +31,14 @@ import dev.atvbridge.tv.server.NsdAdvertiser
 import dev.atvbridge.tv.ui.MainActivity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Long-running `connectedDevice` Foreground Service that owns the bridge lifecycle:
@@ -66,6 +70,9 @@ class BridgeServerService : Service() {
 
     private var startedSubsystems = false
     private var unboundSinceMs: Long? = null
+    private var rebindAttemptCount: Int = 0
+    private var lastComponentToggleMs: Long = 0L
+    private val rebindInFlight = AtomicBoolean(false)
 
     override fun onCreate() {
         super.onCreate()
@@ -125,6 +132,7 @@ class BridgeServerService : Service() {
         // Generate/load ECDSA P-256 cert and launch Netty + NSD off the main thread to avoid ANR.
         serviceScope.launch {
             usageStatsFallback.refresh()
+            ensureListenerComponentEnabled()
             refreshListenerHealthAndMaybeRebind()
 
             val tlsMaterial = try {
@@ -143,7 +151,7 @@ class BridgeServerService : Service() {
                     stateStore = bridgeApp.stateStore,
                     pairingManager = bridgeApp.pairingManager,
                     controllerRegistry = bridgeApp.controllerRegistry,
-                    onRequestListenerRebind = { requestListenerRebind() },
+                    onRequestListenerRebind = { requestListenerRebind(allowComponentToggle = true) },
                     port = BridgeConstants.DEFAULT_PORT,
                     artworkStore = bridgeApp.artworkStore,
                 )
@@ -189,6 +197,7 @@ class BridgeServerService : Service() {
 
         if (!enabled) {
             unboundSinceMs = null
+            rebindAttemptCount = 0
             if (currentStatus != ListenerHealth.DISABLED) {
                 bridgeApp.stateStore.updateNotificationListenerHealth(
                     status = ListenerHealth.DISABLED,
@@ -200,6 +209,7 @@ class BridgeServerService : Service() {
 
         if (currentStatus == ListenerHealth.BOUND) {
             unboundSinceMs = null
+            rebindAttemptCount = 0
             return
         }
 
@@ -216,17 +226,82 @@ class BridgeServerService : Service() {
             unboundSinceMs = now
         } else if (now - since >= BridgeConstants.NLS_UNBOUND_REBIND_THRESHOLD_MS) {
             unboundSinceMs = now
-            requestListenerRebind()
+            val allowToggle = rebindAttemptCount >= 1
+            rebindAttemptCount += 1
+            requestListenerRebind(allowComponentToggle = allowToggle)
         }
     }
 
-    private fun requestListenerRebind() {
+    private fun ensureListenerComponentEnabled() {
+        try {
+            val state = packageManager.getComponentEnabledSetting(nlsComponent)
+            if (state == PackageManager.COMPONENT_ENABLED_STATE_DISABLED) {
+                Log.w(TAG, "MediaNotificationListener was stuck DISABLED; re-enabling")
+                packageManager.setComponentEnabledSetting(
+                    nlsComponent,
+                    PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
+                    PackageManager.DONT_KILL_APP,
+                )
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "Failed checking/enabling listener component", t)
+        }
+    }
+
+    private fun requestListenerRebind(allowComponentToggle: Boolean = true) {
         try {
             Log.i(TAG, "Calling NotificationListenerService.requestRebind($nlsComponent)")
             NotificationListenerService.requestRebind(nlsComponent)
         } catch (t: Throwable) {
             Log.w(TAG, "requestRebind failed", t)
             bridgeApp.stateStore.recordError("Listener rebind failed: ${t.message}")
+        }
+
+        if (!allowComponentToggle) return
+
+        val now = System.currentTimeMillis()
+        if (now - lastComponentToggleMs < COMPONENT_TOGGLE_COOLDOWN_MS) return
+        if (!rebindInFlight.compareAndSet(false, true)) return
+
+        lastComponentToggleMs = now
+        serviceScope.launch {
+            var toggleCompleted = false
+            try {
+                Log.i(TAG, "Escalating listener rebind via PackageManager component toggle")
+                packageManager.setComponentEnabledSetting(
+                    nlsComponent,
+                    PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+                    PackageManager.DONT_KILL_APP,
+                )
+                delay(500L)
+                toggleCompleted = true
+            } catch (t: Throwable) {
+                Log.w(TAG, "Listener component toggle failed", t)
+                bridgeApp.stateStore.recordError("Listener toggle failed: ${t.message}")
+            } finally {
+                withContext(NonCancellable) {
+                    try {
+                        packageManager.setComponentEnabledSetting(
+                            nlsComponent,
+                            PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
+                            PackageManager.DONT_KILL_APP,
+                        )
+                    } catch (t: Throwable) {
+                        Log.e(TAG, "Failed to re-enable listener component", t)
+                    } finally {
+                        rebindInFlight.set(false)
+                    }
+                }
+            }
+
+            if (toggleCompleted && isActive) {
+                delay(500L)
+                try {
+                    NotificationListenerService.requestRebind(nlsComponent)
+                } catch (t: Throwable) {
+                    Log.w(TAG, "Post-toggle requestRebind failed", t)
+                }
+            }
         }
     }
 
@@ -298,6 +373,7 @@ class BridgeServerService : Service() {
         private const val TAG = "BridgeServerService"
         private const val CHANNEL_ID = "ha_atv_bridge_service"
         private const val NOTIFICATION_ID = 1001
+        private const val COMPONENT_TOGGLE_COOLDOWN_MS = 30_000L
 
         /**
          * Safely starts [BridgeServerService] as a foreground service, catching Android 12+

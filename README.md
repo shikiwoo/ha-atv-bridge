@@ -37,15 +37,29 @@ Stock Android TV Remote / ADB polling in Home Assistant struggles with:
 
 ## Quickstart
 
-### 1. Build & Sideload the Android App (Fish)
+### 1. Build & Sideload the Android App
 
-The helper scripts under [`scripts/`](scripts/) default to `TV=10.90.20.202:5555` and `PKG=dev.atvbridge.tv`. Override them with `--tv` / `--pkg` or the `TV` / `PKG` environment variables.
+The helper scripts under [`scripts/`](scripts/) default to `TV=10.90.20.202:5555` and `PKG=dev.atvbridge.tv`.
+
+#### Windows (PowerShell)
+
+```powershell
+# Build debug APK, connect over ADB, install, start via trampoline, and check permissions
+.\scripts\sideload.ps1 -Tv 10.90.20.202:5555
+
+# Grant Notification Listener, Usage Stats fallback, TCL AUTO_START, Doze whitelist, and bind
+.\scripts\setup_permissions.ps1 -Tv 10.90.20.202:5555
+```
+
+#### Linux / macOS (Fish)
+
+Override defaults with `--tv` / `--pkg` or the `TV` / `PKG` environment variables.
 
 ```fish
-# Build debug APK, connect over ADB, install, and check permissions
+# Build debug APK, connect over ADB, install, and check key permissions
 ./scripts/sideload.fish --tv 10.90.20.202:5555
 
-# Grant Notification Listener, Usage Stats fallback, and Doze whitelist
+# Grant Notification Listener, Usage Stats fallback, TCL AUTO_START, and Doze whitelist
 ./scripts/setup_permissions.fish --tv 10.90.20.202:5555
 ```
 
@@ -84,6 +98,14 @@ On TCL Google TV sets (e.g., **TCL 55C6K**), the proprietary `TclAppBoot` subsys
 
 Use the Phase 0 diagnostic script to inspect your TV's exact behavior:
 
+```powershell
+# Windows (PowerShell)
+.\scripts\tcl_spike.ps1 -Tv 10.90.20.202:5555
+.\scripts\test_scenarios.ps1 t4       # FGS, appops (incl. AUTO_START), live listener & logs
+.\scripts\test_scenarios.ps1 rebind   # bounce disallow/allow listener & verify live
+.\scripts\test_scenarios.ps1 logs     # tail filtered logcat
+```
+
 ```fish
 # Reboot TV, wait for ADB, capture filtered logcat, check autostart, test FGS vs trampoline
 ./scripts/tcl_spike.fish --tv 10.90.20.202:5555
@@ -96,7 +118,7 @@ Use the Phase 0 diagnostic script to inspect your TV's exact behavior:
 ./scripts/test_scenarios.fish logs    # tail filtered logcat
 ```
 
-If `TclAppBoot` blocks direct FGS starts, enable **Auto-Start / Allow background running** for `dev.atvbridge.tv` in the TV's Safety Guard / App permissions settings, and keep Home Assistant ADB recovery enabled so it can escalate to the `StartBridgeActivity` trampoline automatically.
+If `TclAppBoot` blocks boot start or listener binding with `callee_does't_have_OP_AUTO_START_permission`, grant `appops set dev.atvbridge.tv AUTO_START allow` (handled automatically by `setup_permissions.ps1` / `setup_permissions.fish`) and keep **Auto-Start / Allow background running** enabled for `dev.atvbridge.tv` in the TV's Safety Guard / App permissions settings. Keep Home Assistant ADB recovery enabled so it can launch the `StartBridgeActivity` trampoline and rebind automatically if needed.
 
 ## Running Tests & Linting
 

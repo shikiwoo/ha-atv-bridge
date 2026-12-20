@@ -43,6 +43,10 @@ the automated test suite (`tests/`), and the Fish ADB helper scripts (`scripts/`
   ```text
   appops set dev.atvbridge.tv GET_USAGE_STATS allow
   ```
+- **Grant TCL Auto-Start (`TclAppBoot` one-time setup on TCL TVs):**
+  ```text
+  appops set dev.atvbridge.tv AUTO_START allow
+  ```
 - **Doze whitelist (optional one-time setup):**
   ```text
   dumpsys deviceidle whitelist +dev.atvbridge.tv

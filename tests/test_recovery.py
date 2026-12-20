@@ -9,7 +9,6 @@ from typing import Any
 import pytest
 from custom_components.ha_atv_bridge.const import (
     ADB_CMD_REBIND_LISTENER,
-    ADB_CMD_START_FGS,
     ADB_CMD_START_TRAMPOLINE,
 )
 from custom_components.ha_atv_bridge.recovery import (
@@ -95,7 +94,7 @@ async def test_grace_period_cancels_when_bridge_recovers_naturally() -> None:
         await mgr.async_shutdown()
 
 
-async def test_server_down_starts_fgs_then_escalates_to_trampoline() -> None:
+async def test_server_down_uses_trampoline_and_retries_with_cooldown() -> None:
     hass = FakeHass()
     mgr = AdbRecoveryManager(
         hass,
@@ -106,9 +105,9 @@ async def test_server_down_starts_fgs_then_escalates_to_trampoline() -> None:
     )
     try:
         await mgr.async_on_state(connected=False, notification_listener_status=None)
-        # First attempt fires FGS after 0.05s; second fires trampoline after 0.08s cooldown.
+        # First attempt fires trampoline after 0.05s; second retries after 0.08s cooldown.
         await asyncio.sleep(0.22)
-        assert hass.adb_commands[:2] == [ADB_CMD_START_FGS, ADB_CMD_START_TRAMPOLINE]
+        assert hass.adb_commands[:2] == [ADB_CMD_START_TRAMPOLINE, ADB_CMD_START_TRAMPOLINE]
         diag = mgr.diagnostic_dict()
         assert diag["recovery_count"] >= 2
         assert diag["last_recovery_action"] == ADB_CMD_START_TRAMPOLINE
@@ -236,7 +235,7 @@ async def test_cooldown_and_circuit_breaker_limit_attempts() -> None:
 
         assert mgr.state == RECOVERY_TRIPPED
         assert len(hass.adb_commands) == 2
-        assert hass.adb_commands == [ADB_CMD_START_FGS, ADB_CMD_START_TRAMPOLINE]
+        assert hass.adb_commands == [ADB_CMD_START_TRAMPOLINE, ADB_CMD_START_TRAMPOLINE]
 
         # Further unhealthy updates while tripped must not trigger more commands.
         await mgr.async_on_state(connected=False, notification_listener_status=None)
@@ -260,13 +259,13 @@ async def test_manual_recovery_bypasses_cooldown_and_circuit_breaker() -> None:
         await mgr.async_on_state(connected=False, notification_listener_status=None)
         await asyncio.sleep(0.1)
         assert mgr.state == RECOVERY_TRIPPED
-        assert hass.adb_commands == [ADB_CMD_START_FGS]
+        assert hass.adb_commands == [ADB_CMD_START_TRAMPOLINE]
 
         ok = await mgr.async_trigger_manual_recovery()
         assert ok is True
         assert hass.adb_commands == [
-            ADB_CMD_START_FGS,
-            ADB_CMD_START_FGS,
+            ADB_CMD_START_TRAMPOLINE,
+            ADB_CMD_START_TRAMPOLINE,
             ADB_CMD_REBIND_LISTENER,
         ]
         assert mgr.state == RECOVERY_IDLE

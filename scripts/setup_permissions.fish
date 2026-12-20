@@ -44,6 +44,12 @@ echo "==> Granting GET_USAGE_STATS via appops"
 adb -s $tv shell appops set $pkg GET_USAGE_STATS allow
 or set failed 1
 
+echo "==> Granting AUTO_START via appops (TCL TclAppBoot)"
+set -l auto_set_out (adb -s $tv shell appops set $pkg AUTO_START allow 2>&1)
+if test $status -ne 0
+    echo "  [WARN] Could not set AUTO_START (may be unsupported on non-TCL TVs): $auto_set_out"
+end
+
 echo "==> Adding $pkg to Doze whitelist"
 adb -s $tv shell dumpsys deviceidle whitelist "+$pkg"
 or set failed 1
@@ -64,6 +70,16 @@ if string match -q "*allow*" -- $usage_out
     echo "  [OK] GET_USAGE_STATS: $usage_out"
 else
     echo "  [FAIL] GET_USAGE_STATS unexpected state: $usage_out" >&2
+    set failed 1
+end
+
+set -l auto_out (adb -s $tv shell appops get $pkg AUTO_START 2>/dev/null | string trim)
+if string match -q "*allow*" -- $auto_out
+    echo "  [OK] AUTO_START: $auto_out"
+else if string match -rq "No operations|Error|Unknown" -- $auto_out
+    echo "  [WARN] AUTO_START: $auto_out"
+else
+    echo "  [FAIL] AUTO_START unexpected state: $auto_out" >&2
     set failed 1
 end
 
