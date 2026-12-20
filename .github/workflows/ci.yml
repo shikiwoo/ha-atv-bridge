@@ -44,6 +44,10 @@ jobs:
           java-version: "17"
 
       - uses: android-actions/setup-android@v3
+        with:
+          # default is "tools platform-tools", but the legacy "tools"
+          # package was removed from the SDK repo and makes sdkmanager fail
+          packages: platform-tools
 
       - uses: gradle/actions/setup-gradle@v4
 
