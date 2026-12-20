@@ -47,6 +47,41 @@ def _install_ha_free_package_shim() -> None:
 _install_ha_free_package_shim()
 
 
+@pytest.fixture(autouse=True, scope="session")
+def _prestart_pycares_shutdown_thread() -> None:
+    """Start pycares' global channel-shutdown thread before any test runs.
+
+    pycares >= 4.9 lazily starts one daemon thread the first time a Channel is created.
+    pytest-homeassistant-custom-component's verify_cleanup snapshots threads per test, so
+    whichever test first triggers aiohttp's DNS resolver gets blamed for a "lingering" thread.
+    Starting it here (session scope runs before function-scoped fixtures) puts it in the baseline.
+    """
+    try:
+        import pycares
+    except ImportError:
+        return
+    pycares.Channel().close()
+
+
+@pytest.fixture(autouse=True)
+def _enable_loopback_sockets():
+    """Re-enable sockets that pytest-homeassistant-custom-component blocks.
+
+    That plugin (via pytest-socket) disables socket.socket for every test, but the client
+    tests deliberately run real TLS/HTTP servers on 127.0.0.1. Its host allowlist (loopback
+    only) stays active, so tests still can't reach the outside network. When the plugin isn't
+    installed (e.g. native Windows without HA), this is a no-op.
+    """
+    try:
+        import pytest_socket
+    except ImportError:
+        yield
+        return
+    pytest_socket.enable_socket()
+    yield
+    pytest_socket.disable_socket(allow_unix_socket=True)
+
+
 def generate_tls_cert_and_fp(
     tmp_dir: Path,
     common_name: str = "ha-atv-bridge-test",
