@@ -356,6 +356,48 @@ async def _safe_error_message(resp: aiohttp.ClientResponse) -> str | None:
     return None
 
 
+_JPEG_SOI = b"\xff\xd8"
+_JPEG_EOI = b"\xff\xd9"
+_PNG_SIG = b"\x89PNG\r\n\x1a\n"
+_PNG_IEND = b"\x00\x00\x00\x00IEND\xaeB\x60\x82"
+_GIF_SIGS = (b"GIF87a", b"GIF89a")
+_GIF_TRAILER = b"\x3b"
+
+
+def is_valid_image_bytes(data: bytes, content_type: str | None = None) -> bool:
+    """Validate image framing/end markers without external dependencies."""
+    if not data:
+        return False
+
+    ct = (content_type or "").split(";", 1)[0].strip().lower()
+
+    if ct in ("image/jpeg", "image/jpg"):
+        return len(data) >= 4 and data.startswith(_JPEG_SOI) and data.endswith(_JPEG_EOI)
+    if ct == "image/png":
+        return len(data) >= 20 and data.startswith(_PNG_SIG) and data.endswith(_PNG_IEND)
+    if ct == "image/webp":
+        if len(data) < 12 or data[:4] != b"RIFF" or data[8:12] != b"WEBP":
+            return False
+        expected_size = 8 + int.from_bytes(data[4:8], "little")
+        return len(data) >= expected_size
+    if ct == "image/gif":
+        return len(data) >= 7 and data[:6] in _GIF_SIGS and data.endswith(_GIF_TRAILER)
+
+    if not ct or ct in ("application/octet-stream", "binary/octet-stream"):
+        if data.startswith(_JPEG_SOI):
+            return len(data) >= 4 and data.endswith(_JPEG_EOI)
+        if data.startswith(_PNG_SIG):
+            return len(data) >= 20 and data.endswith(_PNG_IEND)
+        if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+            expected_size = 8 + int.from_bytes(data[4:8], "little")
+            return len(data) >= expected_size
+        if len(data) >= 7 and data[:6] in _GIF_SIGS:
+            return data.endswith(_GIF_TRAILER)
+        return False
+
+    return ct.startswith("image/")
+
+
 async def async_fetch_artwork(
     host: str,
     port: int,
@@ -386,17 +428,48 @@ async def async_fetch_artwork(
             if resp.status != 200:
                 _LOGGER.debug("Artwork fetch from %s returned HTTP %s", url, resp.status)
                 return None, None
-            data = await resp.content.read(MAX_ARTWORK_BYTES + 1)
-            if len(data) > MAX_ARTWORK_BYTES:
+            if resp.content_length is not None and resp.content_length > MAX_ARTWORK_BYTES:
                 _LOGGER.warning(
-                    "Artwork from %s exceeded %d bytes; ignoring",
+                    "Artwork from %s exceeded %d bytes (Content-Length=%d); ignoring",
                     url,
                     MAX_ARTWORK_BYTES,
+                    resp.content_length,
                 )
                 return None, None
+            chunks = bytearray()
+            async for chunk in resp.content.iter_any():
+                chunks.extend(chunk)
+                if len(chunks) > MAX_ARTWORK_BYTES:
+                    _LOGGER.warning(
+                        "Artwork from %s exceeded %d bytes; ignoring",
+                        url,
+                        MAX_ARTWORK_BYTES,
+                    )
+                    return None, None
+            data = bytes(chunks)
             if not data:
                 return None, None
             content_type = resp.content_type or "image/jpeg"
+            tail_hex = data[-4:].hex()
+            _LOGGER.debug(
+                "Fetched artwork from %s: %d bytes (Content-Length=%s, content_type=%s, tail=%s)",
+                url,
+                len(data),
+                resp.content_length,
+                content_type,
+                tail_hex,
+            )
+            if not is_valid_image_bytes(data, content_type):
+                _LOGGER.debug(
+                    "Rejected invalid or truncated artwork from %s: %d bytes "
+                    "(Content-Length=%s, content_type=%s, tail=%s)",
+                    url,
+                    len(data),
+                    resp.content_length,
+                    content_type,
+                    tail_hex,
+                )
+                return None, None
             return data, content_type
     except aiohttp.ServerFingerprintMismatch as err:
         _LOGGER.warning(

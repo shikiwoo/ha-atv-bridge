@@ -274,6 +274,7 @@ async def test_media_player_artwork_properties_fallback_and_cache(
     monkeypatch.setattr(MediaPlayerEntity, "async_get_media_image", fake_super_get_media_image)
 
     # Local artwork only
+    local_jpeg = b"\xff\xd8\xff\xe0LOCALJPEG\xff\xd9"
     local_state = BridgeState(
         connected=True,
         device_id="dev-123",
@@ -284,17 +285,18 @@ async def test_media_player_artwork_properties_fallback_and_cache(
         health=_healthy_health(),
     )
     coord = FakeCoordinator(local_state)
-    coord.artwork_response = (b"LOCALJPEG", "image/jpeg")
+    coord.artwork_response = (local_jpeg, "image/jpeg")
     mp = BridgeMediaPlayer(coord)
     assert mp.media_image_remotely_accessible is False
     assert mp.media_image_url is None
     assert mp.media_image_hash == "abcd1234abcd1234"
-    assert await mp.async_get_media_image() == (b"LOCALJPEG", "image/jpeg")
+    assert await mp.async_get_media_image() == (local_jpeg, "image/jpeg")
     # Cached hit avoids refetch
-    assert await mp.async_get_media_image() == (b"LOCALJPEG", "image/jpeg")
+    assert await mp.async_get_media_image() == (local_jpeg, "image/jpeg")
     assert coord.artwork_fetch_calls == 1
 
     # Remote URL failing falls back to local TV artwork
+    fallback_jpeg = b"\xff\xd8\xff\xe0FALLBACKJPEG\xff\xd9"
     both_state = BridgeState(
         connected=True,
         device_id="dev-123",
@@ -309,11 +311,11 @@ async def test_media_player_artwork_properties_fallback_and_cache(
         health=_healthy_health(),
     )
     coord.data = both_state
-    coord.artwork_response = (b"FALLBACKJPEG", "image/jpeg")
+    coord.artwork_response = (fallback_jpeg, "image/jpeg")
     assert mp.media_image_url == "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg"
     assert mp.media_image_hash is not None
     assert mp.media_image_hash != "abcd1234abcd1234"
-    assert await mp.async_get_media_image() == (b"FALLBACKJPEG", "image/jpeg")
+    assert await mp.async_get_media_image() == (fallback_jpeg, "image/jpeg")
     assert url_calls == ["https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg"]
     assert coord.artwork_fetch_calls == 2
 
@@ -355,3 +357,54 @@ async def test_media_player_artwork_properties_fallback_and_cache(
         assert mp.media_image_url is None
         assert mp.media_image_hash is None
         assert await mp.async_get_media_image() == (None, None)
+
+
+async def test_media_player_rejects_truncated_artwork_and_falls_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from homeassistant.components.media_player import MediaPlayerEntity
+
+    valid_local = b"\xff\xd8\xff\xe0VALIDLOCAL\xff\xd9"
+    truncated_remote = (b"\xff\xd8\xff\xe0" + b"\x11" * 100 + b"\xff\xd9")[:-6]
+
+    async def fake_truncated_remote(
+        self: BridgeMediaPlayer,
+    ) -> tuple[bytes | None, str | None]:
+        return (truncated_remote, "image/jpeg")
+
+    monkeypatch.setattr(MediaPlayerEntity, "async_get_media_image", fake_truncated_remote)
+
+    state = BridgeState(
+        connected=True,
+        device_id="dev-123",
+        state=StateSnapshot(
+            screen_on=True,
+            media=MediaSnapshot(
+                state="playing",
+                artwork_url="https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg",
+                artwork_hash="deadbeef01234567",
+            ),
+        ),
+        health=_healthy_health(),
+    )
+    coord = FakeCoordinator(state)
+    coord.artwork_response = (valid_local, "image/jpeg")
+    mp = BridgeMediaPlayer(coord)
+    assert await mp.async_get_media_image() == (valid_local, "image/jpeg")
+    assert coord.artwork_fetch_calls == 1
+
+    # Local truncated artwork is rejected and not cached.
+    local_only = BridgeState(
+        connected=True,
+        device_id="dev-123",
+        state=StateSnapshot(
+            screen_on=True,
+            media=MediaSnapshot(state="playing", artwork_hash="bad0bad0bad0bad0"),
+        ),
+        health=_healthy_health(),
+    )
+    coord.data = local_only
+    coord.artwork_response = (truncated_remote, "image/jpeg")
+    assert await mp.async_get_media_image() == (None, None)
+    assert await mp.async_get_media_image() == (None, None)
+    assert coord.artwork_fetch_calls == 3

@@ -75,6 +75,7 @@ class ProtocolSerializationTest {
     fun `state_update vectors preserve explicit nulls and defaults`() {
         for (key in listOf(
             "state_update_playing",
+            "state_update_playing_local_artwork",
             "state_update_degraded_audio_fallback",
             "state_update_standby",
         )) {

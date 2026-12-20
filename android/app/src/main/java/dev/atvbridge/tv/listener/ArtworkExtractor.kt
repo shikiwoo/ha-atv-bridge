@@ -8,6 +8,7 @@ import android.graphics.Canvas
 import android.graphics.drawable.BitmapDrawable
 import android.net.Uri
 import android.os.Build
+import android.util.Log
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.URI
@@ -88,9 +89,108 @@ object ArtworkUriRules {
 }
 
 /**
+ * Pure-JVM image framing/end-marker validation and retry rules (no Android framework types)
+ * so unit tests can verify them directly without Robolectric.
+ */
+object ArtworkValidator {
+    private val JPEG_SOI = byteArrayOf(0xFF.toByte(), 0xD8.toByte())
+    private val JPEG_EOI = byteArrayOf(0xFF.toByte(), 0xD9.toByte())
+    private val PNG_SIG = byteArrayOf(
+        0x89.toByte(),
+        0x50.toByte(),
+        0x4E.toByte(),
+        0x47.toByte(),
+        0x0D.toByte(),
+        0x0A.toByte(),
+        0x1A.toByte(),
+        0x0A.toByte(),
+    )
+    private val PNG_IEND = byteArrayOf(
+        0x00.toByte(),
+        0x00.toByte(),
+        0x00.toByte(),
+        0x00.toByte(),
+        0x49.toByte(),
+        0x45.toByte(),
+        0x4E.toByte(),
+        0x44.toByte(),
+        0xAE.toByte(),
+        0x42.toByte(),
+        0x60.toByte(),
+        0x82.toByte(),
+    )
+
+    private const val HEX_CHARS = "0123456789abcdef"
+
+    fun isValidJpeg(bytes: ByteArray): Boolean {
+        if (bytes.size < 4) return false
+        return startsWith(bytes, JPEG_SOI) && endsWith(bytes, JPEG_EOI)
+    }
+
+    fun isValidPng(bytes: ByteArray): Boolean {
+        if (bytes.size < 20) return false
+        return startsWith(bytes, PNG_SIG) && endsWith(bytes, PNG_IEND)
+    }
+
+    fun isValidImageBytes(bytes: ByteArray, contentType: String = "image/jpeg"): Boolean {
+        if (bytes.isEmpty()) return false
+        val normalized = contentType.substringBefore(';').trim().lowercase()
+        return when (normalized) {
+            "image/jpeg", "image/jpg" -> isValidJpeg(bytes)
+            "image/png" -> isValidPng(bytes)
+            else -> normalized.startsWith("image/")
+        }
+    }
+
+    fun tailHex(bytes: ByteArray, count: Int = 4): String {
+        val len = minOf(count, bytes.size)
+        if (len <= 0) return ""
+        val sb = StringBuilder(len * 2)
+        for (i in (bytes.size - len) until bytes.size) {
+            val v = bytes[i].toInt() and 0xFF
+            sb.append(HEX_CHARS[v ushr 4])
+            sb.append(HEX_CHARS[v and 0x0F])
+        }
+        return sb.toString()
+    }
+
+    fun encodeAndValidateJpeg(
+        quality: Int,
+        fallbackQuality: Int,
+        maxBytes: Int,
+        encode: (Int) -> ByteArray?,
+    ): ByteArray? {
+        val primary = encode(quality)
+        if (primary != null && primary.size <= maxBytes && isValidJpeg(primary)) {
+            return primary
+        }
+        val retry = encode(fallbackQuality) ?: return null
+        return if (retry.size <= maxBytes && isValidJpeg(retry)) retry else null
+    }
+
+    private fun startsWith(bytes: ByteArray, prefix: ByteArray): Boolean {
+        if (bytes.size < prefix.size) return false
+        for (i in prefix.indices) {
+            if (bytes[i] != prefix[i]) return false
+        }
+        return true
+    }
+
+    private fun endsWith(bytes: ByteArray, suffix: ByteArray): Boolean {
+        if (bytes.size < suffix.size) return false
+        val offset = bytes.size - suffix.size
+        for (i in suffix.indices) {
+            if (bytes[offset + i] != suffix[i]) return false
+        }
+        return true
+    }
+}
+
+/**
  * Android bitmap/URI artwork extraction and bounded JPEG encoding helpers.
  */
 object ArtworkExtractor {
+    private const val TAG = "ArtworkExtractor"
     private const val MAX_JPEG_BYTES = 1 * 1024 * 1024
     private const val MAX_CONTENT_READ_BYTES = 4 * 1024 * 1024
     private const val FALLBACK_QUALITY = 65
@@ -134,12 +234,13 @@ object ArtworkExtractor {
             }
 
             try {
-                val primary = compressJpeg(target, quality) ?: return null
-                if (primary.size <= MAX_JPEG_BYTES) {
-                    return primary
+                ArtworkValidator.encodeAndValidateJpeg(
+                    quality = quality,
+                    fallbackQuality = FALLBACK_QUALITY,
+                    maxBytes = MAX_JPEG_BYTES,
+                ) { q ->
+                    compressJpeg(target, q)
                 }
-                val retry = compressJpeg(target, FALLBACK_QUALITY) ?: return null
-                if (retry.size <= MAX_JPEG_BYTES) retry else null
             } finally {
                 if (scaled != null && scaled !== bitmap && !scaled.isRecycled) {
                     scaled.recycle()
@@ -249,11 +350,47 @@ object ArtworkExtractor {
     }
 
     private fun compressJpeg(bitmap: Bitmap, quality: Int): ByteArray? {
-        val out = ByteArrayOutputStream()
-        return if (bitmap.compress(Bitmap.CompressFormat.JPEG, quality, out)) {
-            out.toByteArray()
-        } else {
+        val primary = compressBitmapOnce(bitmap, quality)
+        if (primary != null && ArtworkValidator.isValidJpeg(primary)) {
+            return primary
+        }
+        if (primary != null) {
+            Log.w(
+                TAG,
+                "Compressed JPEG missing SOI/EOI (size=${primary.size}, tail=${ArtworkValidator.tailHex(primary)}); retrying from software ARGB_8888 copy",
+            )
+        }
+        val softwareCopy = try {
+            bitmap.copy(Bitmap.Config.ARGB_8888, false)
+        } catch (_: Throwable) {
             null
+        } ?: return null
+        return try {
+            val retried = compressBitmapOnce(softwareCopy, quality) ?: return null
+            if (ArtworkValidator.isValidJpeg(retried)) {
+                retried
+            } else {
+                Log.w(
+                    TAG,
+                    "Re-encoded JPEG still invalid (size=${retried.size}, tail=${ArtworkValidator.tailHex(retried)}); dropping",
+                )
+                null
+            }
+        } finally {
+            if (!softwareCopy.isRecycled) {
+                softwareCopy.recycle()
+            }
+        }
+    }
+
+    private fun compressBitmapOnce(bitmap: Bitmap, quality: Int): ByteArray? {
+        return ByteArrayOutputStream().use { out ->
+            if (bitmap.compress(Bitmap.CompressFormat.JPEG, quality, out)) {
+                out.flush()
+                out.toByteArray()
+            } else {
+                null
+            }
         }
     }
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import logging
 import ssl
 import time
 from typing import Any
@@ -11,6 +12,7 @@ from typing import Any
 import pytest
 from aiohttp import web
 from custom_components.ha_atv_bridge.client import (
+    MAX_ARTWORK_BYTES,
     BridgeCertMismatchError,
     BridgeConnectionError,
     BridgePairError,
@@ -20,6 +22,7 @@ from custom_components.ha_atv_bridge.client import (
     async_fetch_artwork,
     async_fetch_info,
     async_pair,
+    is_valid_image_bytes,
 )
 from custom_components.ha_atv_bridge.const import WS_CLOSE_TOKEN_REVOKED
 from custom_components.ha_atv_bridge.models import (
@@ -58,6 +61,7 @@ class MockBridgeServer:
         self.push_health_on_connect: dict[str, Any] | None = None
         self.artwork_bytes: bytes | None = None
         self.artwork_content_type: str = "image/jpeg"
+        self.artwork_chunk_size: int | None = None
 
         self._runner: web.AppRunner | None = None
         self.host = "127.0.0.1"
@@ -105,7 +109,7 @@ class MockBridgeServer:
         payload["cert_fp"] = self.cert_fp
         return web.json_response(payload)
 
-    async def _handle_artwork(self, request: web.Request) -> web.Response:
+    async def _handle_artwork(self, request: web.Request) -> web.StreamResponse:
         auth_header = request.headers.get("Authorization")
         self.seen_auth_headers.append(auth_header)
         if auth_header != f"Bearer {VALID_TOKEN}":
@@ -115,6 +119,19 @@ class MockBridgeServer:
                 {"error": "no_artwork", "message": "No active media artwork available"},
                 status=404,
             )
+        if self.artwork_chunk_size is not None:
+            resp = web.StreamResponse(
+                status=200,
+                headers={"Content-Type": self.artwork_content_type},
+            )
+            await resp.prepare(request)
+            data = self.artwork_bytes
+            step = self.artwork_chunk_size
+            for offset in range(0, len(data), step):
+                await resp.write(data[offset : offset + step])
+                await asyncio.sleep(0)
+            await resp.write_eof()
+            return resp
         return web.Response(
             body=self.artwork_bytes,
             content_type=self.artwork_content_type,
@@ -697,3 +714,146 @@ async def test_fetch_artwork_404_401_and_cert_mismatch(
         token=VALID_TOKEN,
         cert_fp=wrong_fp,
     ) == (None, None)
+
+
+def _make_jpeg_bytes(payload_size: int, *, include_internal_eoi: bool = False) -> bytes:
+    header = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00"
+    marker = b"\xff\xd9" if include_internal_eoi else b""
+    filler_len = max(0, payload_size - len(header) - len(marker) - 2)
+    return (
+        header
+        + marker
+        + (b"\xab\xcd" * (filler_len // 2))
+        + b"\x00" * (filler_len % 2)
+        + b"\xff\xd9"
+    )
+
+
+def _make_png_bytes(payload_size: int = 128) -> bytes:
+    sig = b"\x89PNG\r\n\x1a\n"
+    iend = b"\x00\x00\x00\x00IEND\xaeB\x60\x82"
+    filler_len = max(0, payload_size - len(sig) - len(iend))
+    return sig + (b"\x12" * filler_len) + iend
+
+
+async def test_fetch_artwork_full_multirecord_and_chunked_jpeg(
+    mock_bridge: MockBridgeServer,
+) -> None:
+    # 48 KiB spans multiple 16 KiB TLS records (regresses StreamReader.read(n) truncation).
+    full_jpeg = _make_jpeg_bytes(48 * 1024, include_internal_eoi=True)
+    mock_bridge.artwork_bytes = full_jpeg
+    mock_bridge.artwork_content_type = "image/jpeg"
+    mock_bridge.artwork_chunk_size = None
+
+    data, content_type = await async_fetch_artwork(
+        mock_bridge.host,
+        mock_bridge.port,
+        token=VALID_TOKEN,
+        cert_fp=mock_bridge.cert_fp,
+    )
+    assert content_type == "image/jpeg"
+    assert data == full_jpeg
+    assert data is not None and data.endswith(b"\xff\xd9")
+
+    # Also verify chunked multi-frame streaming reads to EOF.
+    mock_bridge.artwork_chunk_size = 4096
+    chunked_data, chunked_ct = await async_fetch_artwork(
+        mock_bridge.host,
+        mock_bridge.port,
+        token=VALID_TOKEN,
+        cert_fp=mock_bridge.cert_fp,
+    )
+    assert chunked_ct == "image/jpeg"
+    assert chunked_data == full_jpeg
+    assert chunked_data is not None and chunked_data.endswith(b"\xff\xd9")
+
+
+async def test_fetch_artwork_rejects_truncated_jpeg_and_png(
+    mock_bridge: MockBridgeServer,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # 6-bytes-short truncated JPEG with an internal FF D9 before the end.
+    full_jpeg = _make_jpeg_bytes(16260, include_internal_eoi=True)
+    truncated_jpeg = full_jpeg[:-6]
+    assert len(truncated_jpeg) == 16254
+    assert not truncated_jpeg.endswith(b"\xff\xd9")
+
+    mock_bridge.artwork_bytes = truncated_jpeg
+    mock_bridge.artwork_content_type = "image/jpeg"
+    mock_bridge.artwork_chunk_size = None
+
+    with caplog.at_level(logging.DEBUG, logger="custom_components.ha_atv_bridge.client"):
+        result = await async_fetch_artwork(
+            mock_bridge.host,
+            mock_bridge.port,
+            token=VALID_TOKEN,
+            cert_fp=mock_bridge.cert_fp,
+        )
+    assert result == (None, None)
+    assert any("Rejected invalid or truncated artwork" in r.message for r in caplog.records)
+
+    # 6-bytes-short truncated PNG
+    full_png = _make_png_bytes(128)
+    mock_bridge.artwork_bytes = full_png[:-6]
+    mock_bridge.artwork_content_type = "image/png"
+    assert await async_fetch_artwork(
+        mock_bridge.host,
+        mock_bridge.port,
+        token=VALID_TOKEN,
+        cert_fp=mock_bridge.cert_fp,
+    ) == (None, None)
+
+
+async def test_fetch_artwork_rejects_oversized_content_length_and_stream(
+    mock_bridge: MockBridgeServer,
+) -> None:
+    oversized = _make_jpeg_bytes(MAX_ARTWORK_BYTES + 1024)
+    mock_bridge.artwork_bytes = oversized
+    mock_bridge.artwork_content_type = "image/jpeg"
+
+    # Via Content-Length header
+    mock_bridge.artwork_chunk_size = None
+    assert await async_fetch_artwork(
+        mock_bridge.host,
+        mock_bridge.port,
+        token=VALID_TOKEN,
+        cert_fp=mock_bridge.cert_fp,
+    ) == (None, None)
+
+    # Via chunked streaming without Content-Length
+    mock_bridge.artwork_chunk_size = 65536
+    assert await async_fetch_artwork(
+        mock_bridge.host,
+        mock_bridge.port,
+        token=VALID_TOKEN,
+        cert_fp=mock_bridge.cert_fp,
+    ) == (None, None)
+
+
+def test_is_valid_image_bytes_formats() -> None:
+    jpeg = _make_jpeg_bytes(64, include_internal_eoi=True)
+    png = _make_png_bytes(64)
+    gif = b"GIF89a\x01\x00\x01\x00\x00\x00\x00;"
+    webp_payload = b"WEBP" + b"\x00" * 12
+    webp = b"RIFF" + len(webp_payload).to_bytes(4, "little") + webp_payload
+
+    assert is_valid_image_bytes(jpeg, "image/jpeg") is True
+    assert is_valid_image_bytes(jpeg, "image/jpeg; charset=binary") is True
+    assert is_valid_image_bytes(jpeg[:-6], "image/jpeg") is False
+    assert is_valid_image_bytes(jpeg, "application/octet-stream") is True
+    assert is_valid_image_bytes(jpeg[:-6], None) is False
+
+    assert is_valid_image_bytes(png, "image/png") is True
+    assert is_valid_image_bytes(png[:-6], "image/png") is False
+    assert is_valid_image_bytes(png, "application/octet-stream") is True
+
+    assert is_valid_image_bytes(gif, "image/gif") is True
+    assert is_valid_image_bytes(gif[:-1], "image/gif") is False
+
+    assert is_valid_image_bytes(webp, "image/webp") is True
+    assert is_valid_image_bytes(webp[:-2], "image/webp") is False
+
+    assert is_valid_image_bytes(b"", "image/jpeg") is False
+    assert is_valid_image_bytes(b"<html>error</html>", "text/html") is False
+    assert is_valid_image_bytes(b"unknownbytes", "application/octet-stream") is False
+    assert is_valid_image_bytes(b"svgdata", "image/svg+xml") is True

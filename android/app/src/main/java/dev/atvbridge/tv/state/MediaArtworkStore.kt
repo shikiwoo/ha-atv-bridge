@@ -1,5 +1,6 @@
 package dev.atvbridge.tv.state
 
+import dev.atvbridge.tv.listener.ArtworkValidator
 import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicReference
 
@@ -35,8 +36,11 @@ class MediaArtworkStore {
 
     fun current(): ArtworkData? = current.get()
 
-    fun update(bytes: ByteArray, contentType: String = "image/jpeg"): ArtworkData {
+    fun update(bytes: ByteArray, contentType: String = "image/jpeg"): ArtworkData? {
         val copy = bytes.copyOf()
+        if (!ArtworkValidator.isValidImageBytes(copy, contentType)) {
+            return null
+        }
         val data = ArtworkData(
             bytes = copy,
             contentType = contentType,

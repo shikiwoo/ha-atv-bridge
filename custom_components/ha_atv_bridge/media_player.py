@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 from datetime import UTC, datetime
 from typing import Any
 
@@ -17,6 +18,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
+from .client import is_valid_image_bytes
 from .const import (
     CMD_NEXT,
     CMD_PAUSE,
@@ -28,6 +30,8 @@ from .const import (
 )
 from .coordinator import BridgeCoordinator
 from .entity import BridgeEntity
+
+_LOGGER = logging.getLogger(__name__)
 
 _ACTION_FEATURE_MAP: dict[str, MediaPlayerEntityFeature] = {
     CMD_PLAY: MediaPlayerEntityFeature.PLAY,
@@ -236,8 +240,28 @@ class BridgeMediaPlayer(BridgeEntity, MediaPlayerEntity):
         content_type: str | None = None
         if media.artwork_url:
             image, content_type = await super().async_get_media_image()
+            if image is not None and not is_valid_image_bytes(image, content_type):
+                _LOGGER.debug(
+                    "Rejected invalid or truncated remote artwork from %s "
+                    "(%d bytes, content_type=%s, tail=%s)",
+                    media.artwork_url,
+                    len(image),
+                    content_type,
+                    image[-4:].hex(),
+                )
+                image, content_type = None, None
         if image is None and media.artwork_hash:
             image, content_type = await self.coordinator.async_fetch_artwork()
+            if image is not None and not is_valid_image_bytes(image, content_type):
+                _LOGGER.debug(
+                    "Rejected invalid or truncated local artwork "
+                    "(hash=%s, %d bytes, content_type=%s, tail=%s)",
+                    media.artwork_hash,
+                    len(image),
+                    content_type,
+                    image[-4:].hex(),
+                )
+                image, content_type = None, None
 
         if image is not None and cache_key:
             self._cached_image_hash = cache_key

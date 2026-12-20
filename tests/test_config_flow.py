@@ -557,7 +557,8 @@ async def test_media_player_artwork_fallback_and_caching_with_stubs(
             ),
         )
         fetch_calls = 0
-        tv_artwork: tuple[bytes | None, str | None] = (b"TVJPEG", "image/jpeg")
+        tv_jpeg = b"\xff\xd8\xff\xe0TVJPEG\xff\xd9"
+        tv_artwork: tuple[bytes | None, str | None] = (tv_jpeg, "image/jpeg")
 
         async def fake_fetch_artwork() -> tuple[bytes | None, str | None]:
             nonlocal fetch_calls
@@ -586,12 +587,13 @@ async def test_media_player_artwork_fallback_and_caching_with_stubs(
         assert entity.media_image_remotely_accessible is False
         assert entity.media_image_url is None
         assert entity.media_image_hash == "aaaa1111bbbb2222"
-        assert await entity.async_get_media_image() == (b"TVJPEG", "image/jpeg")
-        assert await entity.async_get_media_image() == (b"TVJPEG", "image/jpeg")
+        assert await entity.async_get_media_image() == (tv_jpeg, "image/jpeg")
+        assert await entity.async_get_media_image() == (tv_jpeg, "image/jpeg")
         assert fetch_calls == 1
 
         # Remote URL succeeds directly
-        remote_results.append((b"REMOTEJPEG", "image/jpeg"))
+        remote_jpeg = b"\xff\xd8\xff\xe0REMOTEJPEG\xff\xd9"
+        remote_results.append((remote_jpeg, "image/jpeg"))
         coord.data = BridgeState(
             connected=True,
             device_id="dev-123",
@@ -605,13 +607,14 @@ async def test_media_player_artwork_fallback_and_caching_with_stubs(
             health=healthy,
         )
         assert entity.media_image_url == "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg"
-        assert await entity.async_get_media_image() == (b"REMOTEJPEG", "image/jpeg")
+        assert await entity.async_get_media_image() == (remote_jpeg, "image/jpeg")
         assert remote_calls == ["https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg"]
         assert fetch_calls == 1
 
         # Remote URL fails -> falls back to TV artwork endpoint
+        fallback_jpeg = b"\xff\xd8\xff\xe0FALLBACKJPEG\xff\xd9"
         remote_results.append((None, None))
-        tv_artwork = (b"FALLBACKJPEG", "image/jpeg")
+        tv_artwork = (fallback_jpeg, "image/jpeg")
         coord.data = BridgeState(
             connected=True,
             device_id="dev-123",
@@ -625,9 +628,44 @@ async def test_media_player_artwork_fallback_and_caching_with_stubs(
             ),
             health=healthy,
         )
-        assert await entity.async_get_media_image() == (b"FALLBACKJPEG", "image/jpeg")
+        assert await entity.async_get_media_image() == (fallback_jpeg, "image/jpeg")
         assert len(remote_calls) == 2
         assert fetch_calls == 2
+
+        # Remote URL returns truncated JPEG -> falls back to valid local TV artwork
+        truncated_remote = (b"\xff\xd8\xff\xe0" + b"\x11" * 100 + b"\xff\xd9")[:-6]
+        remote_results.append((truncated_remote, "image/jpeg"))
+        coord.data = BridgeState(
+            connected=True,
+            device_id="dev-123",
+            state=StateSnapshot(
+                screen_on=True,
+                media=MediaSnapshot(
+                    state="playing",
+                    artwork_url="https://i.ytimg.com/vi/trunc123456/hqdefault.jpg",
+                    artwork_hash="eeee5555ffff6666",
+                ),
+            ),
+            health=healthy,
+        )
+        assert await entity.async_get_media_image() == (fallback_jpeg, "image/jpeg")
+        assert len(remote_calls) == 3
+        assert fetch_calls == 3
+
+        # Local TV artwork truncated -> rejected and not cached
+        tv_artwork = (truncated_remote, "image/jpeg")
+        coord.data = BridgeState(
+            connected=True,
+            device_id="dev-123",
+            state=StateSnapshot(
+                screen_on=True,
+                media=MediaSnapshot(state="playing", artwork_hash="bad0bad0bad0bad0"),
+            ),
+            health=healthy,
+        )
+        assert await entity.async_get_media_image() == (None, None)
+        assert await entity.async_get_media_image() == (None, None)
+        assert fetch_calls == 5
 
         # Cleared when idle / screen off / disconnected
         for inactive_state in (

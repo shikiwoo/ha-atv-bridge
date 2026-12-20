@@ -113,6 +113,40 @@
       }
     }
   },
+  "state_update_playing_local_artwork": {
+    "v": 1,
+    "type": "state_update",
+    "seq": 9,
+    "ts": 1766216355000,
+    "payload": {
+      "screen_on": true,
+      "audio_active": true,
+      "audio_usage": "media",
+      "foreground_app": "com.spotify.tv.android",
+      "media": {
+        "state": "playing",
+        "app_id": "com.spotify.tv.android",
+        "app_name": "Spotify",
+        "title": "Sample Track Title",
+        "subtitle": null,
+        "artist": "Sample Artist",
+        "album": "Sample Album",
+        "content_type": "music",
+        "duration_ms": 210000,
+        "position_ms": 15000,
+        "position_ts": 1766216355000,
+        "playback_speed": 1.0,
+        "supported_actions": [
+          "play",
+          "pause",
+          "next",
+          "previous"
+        ],
+        "artwork_url": null,
+        "artwork_hash": "a1b2c3d4e5f60718"
+      }
+    }
+  },
   "state_update_degraded_audio_fallback": {
     "v": 1,
     "type": "state_update",

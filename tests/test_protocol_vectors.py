@@ -63,6 +63,7 @@ EXPECTED_VECTOR_KEYS = {
     "pair_response",
     "hello",
     "state_update_playing",
+    "state_update_playing_local_artwork",
     "state_update_degraded_audio_fallback",
     "state_update_standby",
     "health_update_healthy",
@@ -188,6 +189,7 @@ def test_all_vector_keys_present_and_valid(v1_vectors: dict[str, Any]) -> None:
 
     for key in (
         "state_update_playing",
+        "state_update_playing_local_artwork",
         "state_update_degraded_audio_fallback",
         "state_update_standby",
     ):
@@ -240,6 +242,13 @@ def test_models_parse_vectors(v1_vectors: dict[str, Any]) -> None:
     assert "pause" in playing.media.supported_actions
     assert playing.media.artwork_url == "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg"
     assert playing.media.artwork_hash == "0123456789abcdef"
+
+    local_art = parse_state_payload(
+        v1_vectors["state_update_playing_local_artwork"]["payload"]
+    )
+    assert local_art.media.state == "playing"
+    assert local_art.media.artwork_url is None
+    assert local_art.media.artwork_hash == "a1b2c3d4e5f60718"
 
     fallback = parse_state_payload(
         v1_vectors["state_update_degraded_audio_fallback"]["payload"]

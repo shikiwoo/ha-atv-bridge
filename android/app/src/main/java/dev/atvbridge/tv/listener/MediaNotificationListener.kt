@@ -48,6 +48,7 @@ class MediaNotificationListener : NotificationListenerService() {
 
     private val listenerScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val artworkGeneration = AtomicLong(0L)
+    private val metadataRevision = AtomicLong(0L)
 
     @Volatile
     private var artworkJob: Job? = null
@@ -56,10 +57,16 @@ class MediaNotificationListener : NotificationListenerService() {
     private var lastArtworkSourceKey: String? = null
 
     @Volatile
+    private var lastArtworkIdentity: String? = null
+
+    @Volatile
     private var lastArtworkHash: String? = null
 
     @Volatile
     private var pendingArtworkSourceKey: String? = null
+
+    @Volatile
+    private var lastPrimarySessionToken: MediaSession.Token? = null
 
     private val bridgeApp: BridgeApplication
         get() = application as BridgeApplication
@@ -144,8 +151,10 @@ class MediaNotificationListener : NotificationListenerService() {
         artworkJob?.cancel()
         artworkJob = null
         lastArtworkSourceKey = null
+        lastArtworkIdentity = null
         lastArtworkHash = null
         pendingArtworkSourceKey = null
+        lastPrimarySessionToken = null
         bridgeApp.artworkStore.clear()
     }
 
@@ -192,6 +201,7 @@ class MediaNotificationListener : NotificationListenerService() {
                 }
 
                 override fun onMetadataChanged(metadata: MediaMetadata?) {
+                    metadataRevision.incrementAndGet()
                     publishPrimarySession()
                 }
 
@@ -222,6 +232,10 @@ class MediaNotificationListener : NotificationListenerService() {
 
         // Pick the most relevant session: playing > buffering > paused > stopped > idle.
         val primary = controllers.maxByOrNull { controllerPriority(it) } ?: controllers.first()
+        if (primary.sessionToken != lastPrimarySessionToken) {
+            lastPrimarySessionToken = primary.sessionToken
+            metadataRevision.incrementAndGet()
+        }
         bridgeApp.controllerRegistry.setActiveController(primary)
 
         val snapshot = mapControllerToSnapshot(primary)
@@ -355,7 +369,7 @@ class MediaNotificationListener : NotificationListenerService() {
         val baseIdentity = "$packageName|${title.orEmpty()}|${artist.orEmpty()}|${duration ?: -1L}|${mediaId.orEmpty()}"
         val sourceKey: String? = when {
             metadataBitmap != null -> {
-                "bmp|$baseIdentity|${metadataBitmap.width}x${metadataBitmap.height}|${metadataBitmap.generationId}"
+                "bmp|$baseIdentity|${metadataBitmap.width}x${metadataBitmap.height}|rev=${metadataRevision.get()}"
             }
             localContentUri != null -> "uri|$baseIdentity|$localContentUri"
             notifSbn != null -> "notif|${notifSbn.key}|${notifSbn.postTime}|$baseIdentity"
@@ -368,15 +382,15 @@ class MediaNotificationListener : NotificationListenerService() {
         }
 
         val cachedHash = lastArtworkHash
-        if (sourceKey == lastArtworkSourceKey &&
+        val sameIdentity = baseIdentity == lastArtworkIdentity &&
             cachedHash != null &&
             bridgeApp.artworkStore.current()?.hash == cachedHash
-        ) {
+        if (sourceKey == lastArtworkSourceKey && sameIdentity) {
             return finalArtworkUrl to cachedHash
         }
 
         if (sourceKey == pendingArtworkSourceKey && artworkJob?.isActive == true) {
-            return finalArtworkUrl to null
+            return finalArtworkUrl to (if (sameIdentity) cachedHash else null)
         }
 
         val bitmapCopy = when {
@@ -393,9 +407,12 @@ class MediaNotificationListener : NotificationListenerService() {
             return finalArtworkUrl to null
         }
 
-        bridgeApp.artworkStore.clear()
-        lastArtworkSourceKey = null
-        lastArtworkHash = null
+        if (!sameIdentity) {
+            bridgeApp.artworkStore.clear()
+            lastArtworkSourceKey = null
+            lastArtworkIdentity = null
+            lastArtworkHash = null
+        }
         pendingArtworkSourceKey = sourceKey
         val gen = artworkGeneration.incrementAndGet()
         artworkJob?.cancel()
@@ -418,16 +435,29 @@ class MediaNotificationListener : NotificationListenerService() {
 
             if (jpegBytes != null) {
                 val entry = bridgeApp.artworkStore.update(jpegBytes, "image/jpeg")
-                lastArtworkSourceKey = sourceKey
-                lastArtworkHash = entry.hash
-                pendingArtworkSourceKey = null
-                bridgeApp.stateStore.updateMediaArtworkHash(entry.hash)
+                if (entry != null) {
+                    Log.d(
+                        TAG,
+                        "Cached artwork hash=${entry.hash} bytes=${entry.bytes.size} tail=${ArtworkValidator.tailHex(entry.bytes)}",
+                    )
+                    lastArtworkSourceKey = sourceKey
+                    lastArtworkIdentity = baseIdentity
+                    lastArtworkHash = entry.hash
+                    pendingArtworkSourceKey = null
+                    bridgeApp.stateStore.updateMediaArtworkHash(entry.hash)
+                } else {
+                    Log.w(
+                        TAG,
+                        "Rejected invalid encoded artwork (bytes=${jpegBytes.size}, tail=${ArtworkValidator.tailHex(jpegBytes)})",
+                    )
+                    pendingArtworkSourceKey = null
+                }
             } else {
                 pendingArtworkSourceKey = null
             }
         }
 
-        return finalArtworkUrl to null
+        return finalArtworkUrl to (if (sameIdentity) cachedHash else null)
     }
 
     private fun extractMetadataBitmap(metadata: MediaMetadata?): Bitmap? {

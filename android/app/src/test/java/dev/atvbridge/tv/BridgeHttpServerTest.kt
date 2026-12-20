@@ -329,7 +329,7 @@ class BridgeHttpServerTest {
 
             // /api/v1/artwork serves exact bytes, content type, and ETag when cached
             val sampleBytes = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0x01, 0x02, 0xFF.toByte(), 0xD9.toByte())
-            val stored = artworkStore.update(sampleBytes, "image/jpeg")
+            val stored = artworkStore.update(sampleBytes, "image/jpeg")!!
 
             val okConn = openConn("/api/v1/artwork", token)
             assertEquals(200, okConn.responseCode)
@@ -338,6 +338,27 @@ class BridgeHttpServerTest {
             val bodyBytes = okConn.inputStream.use { it.readBytes() }
             okConn.disconnect()
             assertEquals(sampleBytes.toList(), bodyBytes.toList())
+
+            // Multi-record (> 32 KiB) valid JPEG is served intact over TLS ending with FF D9
+            val largeBytes = ByteArray(48 * 1024) { idx ->
+                when (idx) {
+                    0 -> 0xFF.toByte()
+                    1 -> 0xD8.toByte()
+                    48 * 1024 - 2 -> 0xFF.toByte()
+                    48 * 1024 - 1 -> 0xD9.toByte()
+                    else -> (idx and 0x7F).toByte()
+                }
+            }
+            val largeStored = artworkStore.update(largeBytes, "image/jpeg")!!
+            val largeConn = openConn("/api/v1/artwork", token)
+            assertEquals(200, largeConn.responseCode)
+            assertEquals("\"${largeStored.hash}\"", largeConn.getHeaderField("ETag"))
+            val largeBody = largeConn.inputStream.use { it.readBytes() }
+            largeConn.disconnect()
+            assertEquals(largeBytes.size, largeBody.size)
+            assertTrue(largeBytes.contentEquals(largeBody))
+            assertEquals(0xFF.toByte(), largeBody[largeBody.size - 2])
+            assertEquals(0xD9.toByte(), largeBody[largeBody.size - 1])
         } finally {
             server.stop()
         }

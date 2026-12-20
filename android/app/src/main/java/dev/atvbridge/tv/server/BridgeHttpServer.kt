@@ -3,6 +3,7 @@ package dev.atvbridge.tv.server
 import android.os.Build
 import android.util.Log
 import dev.atvbridge.tv.BridgeConstants
+import dev.atvbridge.tv.listener.ArtworkValidator
 import dev.atvbridge.tv.model.CommandAction
 import dev.atvbridge.tv.model.CommandPayload
 import dev.atvbridge.tv.model.CommandResultPayload
@@ -349,6 +350,22 @@ class BridgeHttpServer(
                         )
                         return@get
                     }
+                    if (!ArtworkValidator.isValidImageBytes(artwork.bytes, artwork.contentType)) {
+                        Log.w(
+                            TAG,
+                            "Refusing to serve invalid artwork hash=${artwork.hash} bytes=${artwork.bytes.size} tail=${ArtworkValidator.tailHex(artwork.bytes)} contentType=${artwork.contentType}",
+                        )
+                        call.respondError(
+                            HttpStatusCode.NotFound,
+                            "no_artwork",
+                            "No valid media artwork available",
+                        )
+                        return@get
+                    }
+                    Log.d(
+                        TAG,
+                        "Serving artwork hash=${artwork.hash} bytes=${artwork.bytes.size} tail=${ArtworkValidator.tailHex(artwork.bytes)} contentType=${artwork.contentType}",
+                    )
                     call.response.header(HttpHeaders.ETag, "\"${artwork.hash}\"")
                     call.response.header(HttpHeaders.CacheControl, "private, max-age=60")
                     call.respondBytes(
