@@ -449,13 +449,19 @@ class BridgeWsClient:
         if self._session is None or self._session.closed:
             self._session = aiohttp.ClientSession()
 
+        ws_timeout: Any = (
+            aiohttp.ClientWSTimeout(ws_close=10.0)
+            if hasattr(aiohttp, "ClientWSTimeout")
+            else 10.0
+        )
+
         try:
             async with self._session.ws_connect(
                 self.ws_url,
                 headers=headers,
                 ssl=fingerprint,
                 heartbeat=None,
-                timeout=10.0,
+                timeout=ws_timeout,
             ) as ws:
                 self._ws = ws
                 self._connected = True

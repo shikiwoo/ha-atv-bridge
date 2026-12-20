@@ -7,7 +7,6 @@ import re
 from typing import Any
 
 import voluptuous as vol
-from homeassistant.components.zeroconf import ZeroconfServiceInfo
 from homeassistant.config_entries import (
     ConfigEntry,
     ConfigFlow,
@@ -26,6 +25,11 @@ from homeassistant.helpers.selector import (
     SelectSelectorConfig,
     SelectSelectorMode,
 )
+
+try:
+    from homeassistant.helpers.service_info.zeroconf import ZeroconfServiceInfo
+except ImportError:  # pragma: no cover - HA < 2025.2 fallback
+    from homeassistant.components.zeroconf import ZeroconfServiceInfo
 
 from .client import (
     BridgeCertMismatchError,
@@ -79,7 +83,7 @@ class HaAtvBridgeConfigFlow(ConfigFlow, domain=DOMAIN):
     @callback
     def async_get_options_flow(config_entry: ConfigEntry) -> HaAtvBridgeOptionsFlow:
         """Return the options flow handler."""
-        return HaAtvBridgeOptionsFlow(config_entry)
+        return HaAtvBridgeOptionsFlow()
 
     async def async_step_zeroconf(
         self, discovery_info: ZeroconfServiceInfo
@@ -331,9 +335,6 @@ class HaAtvBridgeConfigFlow(ConfigFlow, domain=DOMAIN):
 class HaAtvBridgeOptionsFlow(OptionsFlow):
     """Handle options flow for Android TV HA Bridge."""
 
-    def __init__(self, config_entry: ConfigEntry) -> None:
-        self._config_entry = config_entry
-
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
@@ -347,7 +348,7 @@ class HaAtvBridgeOptionsFlow(OptionsFlow):
             )
             return self.async_create_entry(title="", data=data)
 
-        options = self._config_entry.options
+        options = self.config_entry.options
         current_adb = options.get(CONF_ADB_ENTITY_ID)
 
         schema_dict: dict[Any, Any] = {}

@@ -3,14 +3,10 @@
   "name": "Android TV HA Bridge",
   "codeowners": [],
   "config_flow": true,
-  "dependencies": ["zeroconf"],
+  "dependencies": [],
   "documentation": "https://github.com/shiki/ha-atv-bridge",
   "iot_class": "local_push",
   "requirements": [],
   "version": "0.1.0",
-  "zeroconf": [
-    {
-      "type": "_ha-atv-bridge._tcp.local."
-    }
-  ]
+  "zeroconf": ["_ha-atv-bridge._tcp.local."]
 }

@@ -53,6 +53,7 @@ class BridgeCoordinator(DataUpdateCoordinator[BridgeState]):
         super().__init__(
             hass,
             _LOGGER,
+            config_entry=entry,
             name=f"{DOMAIN}_{entry.data.get(CONF_DEVICE_ID, entry.entry_id)}",
             update_interval=None,
         )
