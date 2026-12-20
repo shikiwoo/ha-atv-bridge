@@ -38,6 +38,7 @@ from .client import (
     BridgePairError,
     BridgeProtocolError,
     BridgeRateLimitError,
+    BridgeTlsHandshakeError,
     async_fetch_info,
     async_pair,
     normalize_cert_fp,
@@ -115,7 +116,21 @@ class HaAtvBridgeConfigFlow(ConfigFlow, domain=DOMAIN):
             return self.async_abort(reason="cert_mismatch")
         except BridgeProtocolError:
             return self.async_abort(reason="unsupported_protocol")
-        except BridgeConnectionError:
+        except BridgeTlsHandshakeError as err:
+            _LOGGER.warning(
+                "Zeroconf discovery aborted for %s:%s: TLS handshake failed: %s",
+                host,
+                port,
+                err,
+            )
+            return self.async_abort(reason="tls_handshake_failed")
+        except BridgeConnectionError as err:
+            _LOGGER.debug(
+                "Zeroconf discovery aborted for %s:%s: TCP connect failed: %s",
+                host,
+                port,
+                err,
+            )
             return self.async_abort(reason="cannot_connect")
 
         if txt_fp:
@@ -155,7 +170,15 @@ class HaAtvBridgeConfigFlow(ConfigFlow, domain=DOMAIN):
                 errors["base"] = "cert_mismatch"
             except BridgeProtocolError:
                 errors["base"] = "unsupported_protocol"
-            except BridgeConnectionError:
+            except BridgeTlsHandshakeError as err:
+                _LOGGER.warning(
+                    "TLS handshake failed connecting to %s:%s: %s", host, port, err
+                )
+                errors["base"] = "tls_handshake_failed"
+            except BridgeConnectionError as err:
+                _LOGGER.debug(
+                    "TCP connection failed connecting to %s:%s: %s", host, port, err
+                )
                 errors["base"] = "cannot_connect"
             except BridgeError:
                 errors["base"] = "unknown"
@@ -209,7 +232,21 @@ class HaAtvBridgeConfigFlow(ConfigFlow, domain=DOMAIN):
                     errors["base"] = "invalid_pin"
                 except BridgeCertMismatchError:
                     errors["base"] = "cert_mismatch"
-                except BridgeConnectionError:
+                except BridgeTlsHandshakeError as err:
+                    _LOGGER.warning(
+                        "TLS handshake failed pairing with %s:%s: %s",
+                        self._pending[CONF_HOST],
+                        self._pending[CONF_PORT],
+                        err,
+                    )
+                    errors["base"] = "tls_handshake_failed"
+                except BridgeConnectionError as err:
+                    _LOGGER.debug(
+                        "TCP connection failed pairing with %s:%s: %s",
+                        self._pending[CONF_HOST],
+                        self._pending[CONF_PORT],
+                        err,
+                    )
                     errors["base"] = "cannot_connect"
                 except BridgeError:
                     errors["base"] = "unknown"
@@ -296,7 +333,21 @@ class HaAtvBridgeConfigFlow(ConfigFlow, domain=DOMAIN):
                     errors["base"] = "cert_mismatch"
                 except BridgeProtocolError:
                     errors["base"] = "unsupported_protocol"
-                except BridgeConnectionError:
+                except BridgeTlsHandshakeError as err:
+                    _LOGGER.warning(
+                        "TLS handshake failed re-authenticating with %s:%s: %s",
+                        host,
+                        port,
+                        err,
+                    )
+                    errors["base"] = "tls_handshake_failed"
+                except BridgeConnectionError as err:
+                    _LOGGER.debug(
+                        "TCP connection failed re-authenticating with %s:%s: %s",
+                        host,
+                        port,
+                        err,
+                    )
                     errors["base"] = "cannot_connect"
                 except BridgeError:
                     errors["base"] = "unknown"
@@ -400,14 +451,17 @@ class HaAtvBridgeOptionsFlow(OptionsFlow):
                 ),
             )
         ] = bool
+        current_standby = options.get(CONF_STANDBY_STATE, DEFAULT_STANDBY_STATE)
+        if current_standby not in ("off", "idle"):
+            current_standby = DEFAULT_STANDBY_STATE
         schema_dict[
             vol.Optional(
                 CONF_STANDBY_STATE,
-                default=options.get(CONF_STANDBY_STATE, DEFAULT_STANDBY_STATE),
+                default=current_standby,
             )
         ] = SelectSelector(
             SelectSelectorConfig(
-                options=["standby", "off", "idle"],
+                options=["off", "idle"],
                 mode=SelectSelectorMode.DROPDOWN,
             )
         )

@@ -11,7 +11,7 @@ import logging
 import ssl
 import time
 from collections.abc import Awaitable, Callable
-from typing import Any
+from typing import Any, NoReturn
 
 import aiohttp
 
@@ -55,6 +55,10 @@ class BridgeError(Exception):
 
 class BridgeConnectionError(BridgeError):
     """Raised when the TV bridge cannot be reached."""
+
+
+class BridgeTlsHandshakeError(BridgeConnectionError):
+    """Raised when TCP connects to the TV bridge but the TLS handshake fails."""
 
 
 class BridgeCertMismatchError(BridgeError):
@@ -131,6 +135,43 @@ def _extract_peer_cert_fp(resp: aiohttp.ClientResponse) -> str | None:
     return cert_sha256_hex(der_bytes)
 
 
+def _is_tls_handshake_error(err: BaseException) -> bool:
+    """Return True when an error indicates a TLS handshake failure rather than TCP failure."""
+    if isinstance(err, (aiohttp.ClientSSLError, ssl.SSLError)):
+        return True
+    if isinstance(err, aiohttp.ClientConnectorError):
+        os_err = getattr(err, "os_error", None)
+        # Netty/Conscrypt ALPN crashes close or reset the TCP socket mid-ClientHello
+        # without sending a TLS alert, which aiohttp reports as reset/broken pipe.
+        if isinstance(os_err, (ssl.SSLError, ConnectionResetError, BrokenPipeError)):
+            return True
+        if isinstance(err.__cause__, (ssl.SSLError, ConnectionResetError, BrokenPipeError)):
+            return True
+    return False
+
+
+def _raise_connection_error(url: str, err: BaseException) -> NoReturn:
+    """Classify a transport error into TLS handshake failure vs TCP connect/timeout failure."""
+    if _is_tls_handshake_error(err):
+        cause = getattr(err, "os_error", None) or err.__cause__
+        _LOGGER.debug(
+            "TLS handshake failed connecting to %s: %s (cause=%r)",
+            url,
+            err,
+            cause,
+        )
+        raise BridgeTlsHandshakeError(
+            f"TLS handshake failed connecting to {url}: {err}"
+        ) from err
+    if isinstance(err, TimeoutError):
+        _LOGGER.debug("TCP connection timed out to %s: %s", url, err)
+        raise BridgeConnectionError(
+            f"Connection timed out connecting to {url}: {err}"
+        ) from err
+    _LOGGER.debug("TCP connection failed to %s: %s", url, err)
+    raise BridgeConnectionError(f"Failed to connect to {url}: {err}") from err
+
+
 def _now_ms() -> int:
     return int(time.time() * 1000)
 
@@ -182,7 +223,7 @@ async def async_fetch_info(
             f"got {err.got.hex()}"
         ) from err
     except (TimeoutError, aiohttp.ClientError, OSError) as err:
-        raise BridgeConnectionError(f"Failed to connect to {url}: {err}") from err
+        _raise_connection_error(url, err)
     finally:
         if owns_session:
             await active_session.close()
@@ -271,7 +312,7 @@ async def async_pair(
             f"got {err.got.hex()}"
         ) from err
     except (TimeoutError, aiohttp.ClientError, OSError) as err:
-        raise BridgeConnectionError(f"Failed to connect to {url}: {err}") from err
+        _raise_connection_error(url, err)
     finally:
         if owns_session:
             await active_session.close()
@@ -497,8 +538,12 @@ class BridgeWsClient:
             suppress_disconnect_cb = True
             raise
         except (TimeoutError, aiohttp.ClientError, OSError) as err:
-            disconnect_reason = str(err) or type(err).__name__
-            _LOGGER.debug("WS connection error to %s: %s", self.ws_url, err)
+            if _is_tls_handshake_error(err):
+                disconnect_reason = f"tls_handshake_failed:{err or type(err).__name__}"
+                _LOGGER.debug("WSS TLS handshake failed to %s: %s", self.ws_url, err)
+            else:
+                disconnect_reason = str(err) or type(err).__name__
+                _LOGGER.debug("WSS TCP connection error to %s: %s", self.ws_url, err)
         finally:
             self._connected = False
             self._ws = None

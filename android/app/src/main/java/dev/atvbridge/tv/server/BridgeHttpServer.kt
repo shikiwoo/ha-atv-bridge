@@ -24,10 +24,10 @@ import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.serialization.kotlinx.json.json
-import io.ktor.server.application.ApplicationCallPipeline
-import io.ktor.server.application.call
+import io.ktor.server.application.Application
+import io.ktor.server.application.createRouteScopedPlugin
 import io.ktor.server.application.install
-import io.ktor.server.engine.applicationEngineEnvironment
+import io.ktor.server.engine.EmbeddedServer
 import io.ktor.server.engine.embeddedServer
 import io.ktor.server.engine.sslConnector
 import io.ktor.server.netty.Netty
@@ -50,6 +50,12 @@ import io.ktor.websocket.CloseReason
 import io.ktor.websocket.Frame
 import io.ktor.websocket.close
 import io.ktor.websocket.readText
+import io.netty.channel.ChannelHandlerContext
+import io.netty.channel.ChannelInboundHandlerAdapter
+import io.netty.channel.ChannelPipeline
+import io.netty.handler.codec.DecoderException
+import io.netty.handler.ssl.NotSslRecordException
+import io.netty.handler.ssl.SslHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -66,9 +72,14 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.decodeFromJsonElement
-import java.time.Duration
+import java.net.InetSocketAddress
+import java.net.SocketAddress
+import java.nio.channels.ClosedChannelException
 import java.util.concurrent.CopyOnWriteArraySet
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import javax.net.ssl.SSLException
+import kotlin.time.Duration.Companion.seconds
 
 /**
  * Embedded Ktor HTTPS + WSS server running on port 8765 inside `BridgeServerService`.
@@ -87,11 +98,12 @@ class BridgeHttpServer(
     private val controllerRegistry: MediaControllerRegistry,
     private val onRequestListenerRebind: () -> Unit,
     private val port: Int = BridgeConstants.DEFAULT_PORT,
+    private val onPipelineConfigured: ((ChannelPipeline) -> Unit)? = null,
 ) {
     private val activeSessions = CopyOnWriteArraySet<DefaultWebSocketServerSession>()
     private var serverScope: CoroutineScope? = null
     private var revocationJob: Job? = null
-    private var engine: NettyApplicationEngine? = null
+    private var engine: EmbeddedServer<NettyApplicationEngine, NettyApplicationEngine.Configuration>? = null
 
     @Synchronized
     fun start() {
@@ -107,158 +119,219 @@ class BridgeHttpServer(
             }
         }
 
-        val env = applicationEngineEnvironment {
-            sslConnector(
-                keyStore = tlsMaterial.keyStore,
-                keyAlias = tlsMaterial.keyAlias,
-                keyStorePassword = { tlsMaterial.password },
-                privateKeyPassword = { tlsMaterial.password },
-            ) {
-                host = "0.0.0.0"
-                this.port = this@BridgeHttpServer.port
-                keyStorePath = tlsMaterial.keyStoreFile
+        val netty = embeddedServer(Netty, configure = { configureNettyEngine(this) }) {
+            configureApplication()
+        }
+        netty.start(wait = false)
+        engine = netty
+        stateStore.setServerRunning(true)
+        Log.i(TAG, "Bridge HTTPS/WSS server listening on 0.0.0.0:$port (HTTP/1.1 TLS, HTTP/2 disabled)")
+    }
+
+    internal fun configureNettyEngine(config: NettyApplicationEngine.Configuration) {
+        // Disable HTTP/2 so Ktor's NettyChannelInitializer does not install ALPN
+        // (ApplicationProtocolConfig / NegotiatedPipelineInitializer). Netty's
+        // JdkAlpnSslEngine throws AssertionError against Android's Conscrypt TLS stack.
+        config.enableHttp2 = false
+        config.sslConnector(
+            keyStore = tlsMaterial.keyStore,
+            keyAlias = tlsMaterial.keyAlias,
+            keyStorePassword = { tlsMaterial.password },
+            privateKeyPassword = { tlsMaterial.password },
+        ) {
+            host = "0.0.0.0"
+            port = this@BridgeHttpServer.port
+            keyStorePath = tlsMaterial.keyStoreFile
+        }
+        config.channelPipelineConfig = {
+            installTlsHandshakeObserver(this)
+            onPipelineConfigured?.invoke(this)
+        }
+        // Startup self-check regression guard.
+        check(!config.enableHttp2) {
+            "HTTP/2 must remain disabled on Android (Netty JdkAlpnSslEngine fails on Conscrypt)"
+        }
+    }
+
+    private fun installTlsHandshakeObserver(pipeline: ChannelPipeline) {
+        val sslHandler = pipeline.get(SslHandler::class.java) ?: return
+        val reported = AtomicBoolean(false)
+
+        fun reportTlsFailure(remoteAddress: SocketAddress?, cause: Throwable?) {
+            val root = unwrapDecoderException(cause)
+            val remoteIp = formatRemoteIp(remoteAddress)
+            if (root == null || root is ClosedChannelException) {
+                Log.d(TAG, "TLS channel closed before handshake from $remoteIp")
+                return
+            }
+            if (reported.compareAndSet(false, true)) {
+                val causeSummary = "${root.javaClass.simpleName}: ${root.message ?: "no detail"}"
+                Log.w(TAG, "TLS handshake failed from $remoteIp: $causeSummary")
+                stateStore.recordError("TLS handshake failed ($remoteIp): $causeSummary")
+            }
+        }
+
+        sslHandler.handshakeFuture().addListener { future ->
+            if (!future.isSuccess) {
+                reportTlsFailure(pipeline.channel().remoteAddress(), future.cause())
+            }
+        }
+
+        if (pipeline.context(TLS_ERROR_HANDLER_NAME) == null && pipeline.context("ssl") != null) {
+            pipeline.addAfter(
+                "ssl",
+                TLS_ERROR_HANDLER_NAME,
+                object : ChannelInboundHandlerAdapter() {
+                    override fun exceptionCaught(ctx: ChannelHandlerContext, cause: Throwable) {
+                        if (isTlsHandshakeException(cause, sslHandler)) {
+                            reportTlsFailure(ctx.channel().remoteAddress(), cause)
+                            ctx.close()
+                        } else {
+                            ctx.fireExceptionCaught(cause)
+                        }
+                    }
+                },
+            )
+        }
+    }
+
+    private fun Application.configureApplication() {
+        install(ContentNegotiation) {
+            json(ProtocolJson)
+        }
+
+        install(WebSockets) {
+            pingPeriod = 15.seconds
+            timeout = 30.seconds
+            maxFrameSize = Long.MAX_VALUE
+            masking = false
+        }
+
+        routing {
+            get("/api/v1/info") {
+                call.respond(
+                    InfoResponse(
+                        deviceId = deviceId,
+                        model = model,
+                        appVersion = BridgeConstants.APP_VERSION,
+                        protoMin = BridgeConstants.PROTO_MIN,
+                        protoMax = BridgeConstants.PROTO_MAX,
+                        paired = pairingManager.hasPairedClients(),
+                        certFp = tlsMaterial.fingerprintHex,
+                    ),
+                )
             }
 
-            module {
-                install(ContentNegotiation) {
-                    json(ProtocolJson)
+            post("/api/v1/pair") {
+                val rawBody = try {
+                    call.receiveText()
+                } catch (t: Throwable) {
+                    call.respondError(
+                        HttpStatusCode.BadRequest,
+                        "bad_request",
+                        "Unable to read request body",
+                    )
+                    return@post
                 }
 
-                install(WebSockets) {
-                    pingPeriod = Duration.ofSeconds(15)
-                    timeout = Duration.ofSeconds(30)
-                    maxFrameSize = Long.MAX_VALUE
-                    masking = false
+                val request = try {
+                    ProtocolJson.decodeFromString<PairRequest>(rawBody)
+                } catch (e: SerializationException) {
+                    call.respondError(
+                        HttpStatusCode.BadRequest,
+                        "bad_request",
+                        "Malformed pairing JSON: ${e.message}",
+                    )
+                    return@post
+                } catch (e: IllegalArgumentException) {
+                    call.respondError(
+                        HttpStatusCode.BadRequest,
+                        "bad_request",
+                        "Invalid pairing request: ${e.message}",
+                    )
+                    return@post
                 }
 
-                routing {
-                    get("/api/v1/info") {
+                when (val outcome = pairingManager.attemptPair(
+                    submittedPin = request.pin,
+                    haInstanceId = request.haInstanceId,
+                    clientName = request.clientName,
+                )) {
+                    is PairAttemptResult.Success -> {
+                        Log.i(
+                            TAG,
+                            "Paired client '${request.clientName}' (${request.haInstanceId})",
+                        )
                         call.respond(
-                            InfoResponse(
+                            HttpStatusCode.OK,
+                            PairResponse(
+                                token = outcome.token,
                                 deviceId = deviceId,
                                 model = model,
                                 appVersion = BridgeConstants.APP_VERSION,
-                                protoMin = BridgeConstants.PROTO_MIN,
-                                protoMax = BridgeConstants.PROTO_MAX,
-                                paired = pairingManager.hasPairedClients(),
+                                protoVersion = BridgeConstants.PROTO_VERSION,
                                 certFp = tlsMaterial.fingerprintHex,
                             ),
                         )
                     }
 
-                    post("/api/v1/pair") {
-                        val rawBody = try {
-                            call.receiveText()
-                        } catch (t: Throwable) {
-                            call.respondError(
-                                HttpStatusCode.BadRequest,
-                                "bad_request",
-                                "Unable to read request body",
-                            )
-                            return@post
-                        }
-
-                        val request = try {
-                            ProtocolJson.decodeFromString<PairRequest>(rawBody)
-                        } catch (e: SerializationException) {
-                            call.respondError(
-                                HttpStatusCode.BadRequest,
-                                "bad_request",
-                                "Malformed pairing JSON: ${e.message}",
-                            )
-                            return@post
-                        } catch (e: IllegalArgumentException) {
-                            call.respondError(
-                                HttpStatusCode.BadRequest,
-                                "bad_request",
-                                "Invalid pairing request: ${e.message}",
-                            )
-                            return@post
-                        }
-
-                        when (val outcome = pairingManager.attemptPair(
-                            submittedPin = request.pin,
-                            haInstanceId = request.haInstanceId,
-                            clientName = request.clientName,
-                        )) {
-                            is PairAttemptResult.Success -> {
-                                Log.i(
-                                    TAG,
-                                    "Paired client '${request.clientName}' (${request.haInstanceId})",
-                                )
-                                call.respond(
-                                    HttpStatusCode.OK,
-                                    PairResponse(
-                                        token = outcome.token,
-                                        deviceId = deviceId,
-                                        model = model,
-                                        appVersion = BridgeConstants.APP_VERSION,
-                                        protoVersion = BridgeConstants.PROTO_VERSION,
-                                        certFp = tlsMaterial.fingerprintHex,
-                                    ),
-                                )
-                            }
-
-                            is PairAttemptResult.BadRequest -> {
-                                call.respondError(
-                                    HttpStatusCode.BadRequest,
-                                    "bad_request",
-                                    outcome.message,
-                                )
-                            }
-
-                            is PairAttemptResult.InvalidPin -> {
-                                call.respondError(
-                                    HttpStatusCode.Unauthorized,
-                                    "invalid_pin",
-                                    outcome.message,
-                                )
-                            }
-
-                            is PairAttemptResult.RateLimited -> {
-                                call.response.header(
-                                    HttpHeaders.RetryAfter,
-                                    outcome.retryAfterSeconds.toString(),
-                                )
-                                call.respondError(
-                                    HttpStatusCode.TooManyRequests,
-                                    "rate_limited",
-                                    outcome.message,
-                                )
-                            }
-                        }
+                    is PairAttemptResult.BadRequest -> {
+                        call.respondError(
+                            HttpStatusCode.BadRequest,
+                            "bad_request",
+                            outcome.message,
+                        )
                     }
 
-                    // Intercept in Plugins phase so missing/invalid Bearer tokens return HTTP 401
-                    // *before* Ktor performs the WebSocket 101 Switching Protocols upgrade.
-                    route("/api/v1/ws") {
-                        intercept(ApplicationCallPipeline.Plugins) {
-                            val token = extractBearerToken(
-                                call.request.headers[HttpHeaders.Authorization],
-                            )
-                            if (token == null || !pairingManager.verifyToken(token)) {
-                                call.respondError(
-                                    HttpStatusCode.Unauthorized,
-                                    "unauthorized",
-                                    "Missing, invalid, or revoked bearer token",
-                                )
-                                finish()
-                            }
-                        }
+                    is PairAttemptResult.InvalidPin -> {
+                        call.respondError(
+                            HttpStatusCode.Unauthorized,
+                            "invalid_pin",
+                            outcome.message,
+                        )
+                    }
 
-                        webSocket {
-                            handleWebSocketSession(this)
-                        }
+                    is PairAttemptResult.RateLimited -> {
+                        call.response.header(
+                            HttpHeaders.RetryAfter,
+                            outcome.retryAfterSeconds.toString(),
+                        )
+                        call.respondError(
+                            HttpStatusCode.TooManyRequests,
+                            "rate_limited",
+                            outcome.message,
+                        )
                     }
                 }
             }
-        }
 
-        val netty = embeddedServer(Netty, environment = env)
-        netty.start(wait = false)
-        engine = netty
-        stateStore.setServerRunning(true)
-        Log.i(TAG, "Bridge HTTPS/WSS server listening on 0.0.0.0:$port")
+            // Route-scoped plugin ensures missing/invalid Bearer tokens return HTTP 401
+            // strictly on `/api/v1/ws` *before* Ktor performs the WebSocket 101 upgrade.
+            // (In Ktor 3, calling bare `intercept(ApplicationCallPipeline.Plugins)` inside
+            // `route {}` resolves to the outer `Application.intercept`, protecting all routes!)
+            val wsAuthPlugin = createRouteScopedPlugin("WsBearerAuth") {
+                onCall { call ->
+                    val token = extractBearerToken(
+                        call.request.headers[HttpHeaders.Authorization],
+                    )
+                    if (token == null || !pairingManager.verifyToken(token)) {
+                        call.respondError(
+                            HttpStatusCode.Unauthorized,
+                            "unauthorized",
+                            "Missing, invalid, or revoked bearer token",
+                        )
+                    }
+                }
+            }
+
+            route("/api/v1/ws") {
+                install(wsAuthPlugin)
+
+                webSocket {
+                    handleWebSocketSession(this)
+                }
+            }
+        }
     }
 
     @Synchronized
@@ -542,6 +615,29 @@ class BridgeHttpServer(
 
     companion object {
         private const val TAG = "BridgeHttpServer"
+        private const val TLS_ERROR_HANDLER_NAME = "tlsHandshakeErrorHandler"
+
+        private fun unwrapDecoderException(cause: Throwable?): Throwable? {
+            var current = cause
+            while (current is DecoderException && current.cause != null) {
+                current = current.cause
+            }
+            return current
+        }
+
+        private fun isTlsHandshakeException(cause: Throwable, sslHandler: SslHandler): Boolean {
+            val root = unwrapDecoderException(cause)
+            return root is SSLException ||
+                root is NotSslRecordException ||
+                root is AssertionError ||
+                !sslHandler.handshakeFuture().isDone
+        }
+
+        private fun formatRemoteIp(remoteAddress: SocketAddress?): String {
+            return (remoteAddress as? InetSocketAddress)?.address?.hostAddress
+                ?: remoteAddress?.toString()
+                ?: "unknown"
+        }
 
         fun extractBearerToken(authHeader: String?): String? {
             if (authHeader.isNullOrBlank()) return null

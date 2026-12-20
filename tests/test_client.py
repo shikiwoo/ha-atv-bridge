@@ -12,8 +12,10 @@ import pytest
 from aiohttp import web
 from custom_components.ha_atv_bridge.client import (
     BridgeCertMismatchError,
+    BridgeConnectionError,
     BridgePairError,
     BridgeRateLimitError,
+    BridgeTlsHandshakeError,
     BridgeWsClient,
     async_fetch_info,
     async_pair,
@@ -498,3 +500,113 @@ async def test_ws_reconnects_with_backoff(mock_bridge: MockBridgeServer) -> None
         assert timestamps[1] - timestamps[0] >= 0.12
     finally:
         await client.async_stop()
+
+
+async def test_fetch_info_plaintext_server_raises_tls_handshake_error() -> None:
+    async def send_plaintext(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        await reader.read(1024)
+        writer.write(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+        await writer.drain()
+        writer.close()
+        await writer.wait_closed()
+
+    server = await asyncio.start_server(send_plaintext, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    try:
+        with pytest.raises(BridgeTlsHandshakeError) as exc_info:
+            await async_fetch_info("127.0.0.1", port, timeout=2.0)
+        assert isinstance(exc_info.value, BridgeConnectionError)
+    finally:
+        server.close()
+        await server.wait_closed()
+
+
+async def test_fetch_info_mid_handshake_reset_raises_tls_handshake_error() -> None:
+    # Simulates Netty's JdkAlpnSslEngine AssertionError on Android Conscrypt:
+    # TCP connects, server reads ClientHello, then drops the socket with no TLS alert.
+    async def drop_mid_handshake(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        await reader.read(1024)
+        writer.close()
+        await writer.wait_closed()
+
+    server = await asyncio.start_server(drop_mid_handshake, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    try:
+        with pytest.raises(BridgeTlsHandshakeError) as exc_info:
+            await async_fetch_info("127.0.0.1", port, timeout=2.0)
+        assert isinstance(exc_info.value, BridgeConnectionError)
+    finally:
+        server.close()
+        await server.wait_closed()
+
+
+async def test_fetch_info_tcp_refused_raises_connection_error_not_tls() -> None:
+    # Grab an ephemeral port and close it immediately so TCP connect is refused.
+    async def noop(
+        _reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        writer.close()
+        await writer.wait_closed()
+
+    server = await asyncio.start_server(noop, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    server.close()
+    await server.wait_closed()
+
+    with pytest.raises(BridgeConnectionError) as exc_info:
+        await async_fetch_info("127.0.0.1", port, timeout=2.0)
+    assert not isinstance(exc_info.value, BridgeTlsHandshakeError)
+
+
+async def test_fetch_info_timeout_raises_connection_error_not_tls() -> None:
+    release = asyncio.Event()
+
+    async def hang(
+        _reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        try:
+            await release.wait()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    server = await asyncio.start_server(hang, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    try:
+        with pytest.raises(BridgeConnectionError) as exc_info:
+            await async_fetch_info("127.0.0.1", port, timeout=0.15)
+        assert not isinstance(exc_info.value, BridgeTlsHandshakeError)
+    finally:
+        release.set()
+        server.close()
+        await server.wait_closed()
+
+
+async def test_pair_tls_handshake_failure_raises_tls_handshake_error() -> None:
+    async def send_plaintext(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        await reader.read(1024)
+        writer.write(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+        await writer.drain()
+        writer.close()
+        await writer.wait_closed()
+
+    server = await asyncio.start_server(send_plaintext, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    try:
+        with pytest.raises(BridgeTlsHandshakeError):
+            await async_pair(
+                "127.0.0.1",
+                port,
+                pin=VALID_PIN,
+                ha_instance_id="ha-main-01",
+                timeout=2.0,
+            )
+    finally:
+        server.close()
+        await server.wait_closed()

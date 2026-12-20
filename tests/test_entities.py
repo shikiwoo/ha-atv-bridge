@@ -48,7 +48,7 @@ class FakeCoordinator:
         *,
         use_audio_fallback: bool = True,
         treat_buffering_as_playing: bool = True,
-        standby_state: str = "standby",
+        standby_state: str = "off",
     ) -> None:
         self.data = data
         self.entry = SimpleNamespace(
@@ -147,12 +147,16 @@ def test_media_player_screen_off_standby_vs_off() -> None:
         state=StateSnapshot(screen_on=False, media=MediaSnapshot(state="stopped")),
         health=_healthy_health(),
     )
-    mp_standby = BridgeMediaPlayer(FakeCoordinator(data, standby_state="standby"))
-    assert mp_standby.state == MediaPlayerState.STANDBY
-    assert mp_standby.extra_state_attributes["state_source"] == "power"
-
     mp_off = BridgeMediaPlayer(FakeCoordinator(data, standby_state="off"))
     assert mp_off.state == MediaPlayerState.OFF
+    assert mp_off.extra_state_attributes["state_source"] == "power"
+
+    mp_idle = BridgeMediaPlayer(FakeCoordinator(data, standby_state="idle"))
+    assert mp_idle.state == MediaPlayerState.IDLE
+
+    # Legacy option value "standby" falls back cleanly to OFF (STANDBY removed in HA 2026.8).
+    mp_legacy_standby = BridgeMediaPlayer(FakeCoordinator(data, standby_state="standby"))
+    assert mp_legacy_standby.state == MediaPlayerState.OFF
 
 
 def test_media_player_audio_fallback_when_listener_unbound() -> None:

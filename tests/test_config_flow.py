@@ -196,3 +196,238 @@ def test_config_flow_and_coordinator_ha_2026_compat(monkeypatch: pytest.MonkeyPa
     finally:
         for mod_name in target_modules:
             sys.modules.pop(mod_name, None)
+
+
+def test_strings_and_translations_include_tls_handshake_failed() -> None:
+    """Ensure strings.json and translations/en.json match and expose tls_handshake_failed."""
+    strings = json.loads((INTEGRATION_DIR / "strings.json").read_text(encoding="utf-8"))
+    en = json.loads(
+        (INTEGRATION_DIR / "translations" / "en.json").read_text(encoding="utf-8")
+    )
+    assert strings == en
+    assert "tls_handshake_failed" in strings["config"]["error"]
+    assert "tls_handshake_failed" in strings["config"]["abort"]
+    assert "cannot_connect" in strings["config"]["error"]
+    assert "cannot_connect" in strings["config"]["abort"]
+
+
+async def test_config_flow_distinguishes_tls_handshake_from_tcp_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify user and zeroconf steps map TLS handshake vs TCP errors separately."""
+    from custom_components.ha_atv_bridge.client import (
+        BridgeConnectionError,
+        BridgeTlsHandshakeError,
+    )
+
+    target_module = "custom_components.ha_atv_bridge.config_flow"
+
+    class FakeConfigFlow:
+        def __init_subclass__(cls, domain: str | None = None, **kwargs: Any) -> None:
+            super().__init_subclass__(**kwargs)
+            cls.domain = domain
+
+        def async_show_form(self, **kwargs: Any) -> dict[str, Any]:
+            return {"type": "form", **kwargs}
+
+        def async_abort(self, *, reason: str) -> dict[str, Any]:
+            return {"type": "abort", "reason": reason}
+
+    class _Dummy:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+    def _dummy_fn(*args: Any, **kwargs: Any) -> Any:
+        return args[0] if args else None
+
+    fake_modules: dict[str, types.ModuleType] = {
+        "homeassistant": _make_module("homeassistant"),
+        "homeassistant.components": _make_module("homeassistant.components"),
+        "homeassistant.components.zeroconf": _make_module("homeassistant.components.zeroconf"),
+        "homeassistant.config_entries": _make_module(
+            "homeassistant.config_entries",
+            ConfigEntry=object,
+            ConfigFlow=FakeConfigFlow,
+            ConfigFlowResult=dict[str, Any],
+            OptionsFlow=object,
+        ),
+        "homeassistant.core": _make_module(
+            "homeassistant.core",
+            HomeAssistant=object,
+            callback=_dummy_fn,
+        ),
+        "homeassistant.helpers": _make_module("homeassistant.helpers"),
+        "homeassistant.helpers.instance_id": _make_module(
+            "homeassistant.helpers.instance_id",
+            async_get=_dummy_fn,
+        ),
+        "homeassistant.helpers.selector": _make_module(
+            "homeassistant.helpers.selector",
+            EntitySelector=_Dummy,
+            EntitySelectorConfig=_Dummy,
+            NumberSelector=_Dummy,
+            NumberSelectorConfig=_Dummy,
+            NumberSelectorMode=types.SimpleNamespace(BOX="box"),
+            SelectSelector=_Dummy,
+            SelectSelectorConfig=_Dummy,
+            SelectSelectorMode=types.SimpleNamespace(DROPDOWN="dropdown"),
+        ),
+        "homeassistant.helpers.service_info": _make_module("homeassistant.helpers.service_info"),
+        "homeassistant.helpers.service_info.zeroconf": _make_module(
+            "homeassistant.helpers.service_info.zeroconf",
+            ZeroconfServiceInfo=object,
+        ),
+    }
+
+    if importlib.util.find_spec("voluptuous") is None:
+        fake_modules["voluptuous"] = _make_module(
+            "voluptuous",
+            Schema=_Dummy,
+            Required=_dummy_fn,
+            Optional=_dummy_fn,
+        )
+
+    monkeypatch.delitem(sys.modules, target_module, raising=False)
+    for mod_name, mod in fake_modules.items():
+        monkeypatch.setitem(sys.modules, mod_name, mod)
+
+    try:
+        config_flow = importlib.import_module(target_module)
+        flow = config_flow.HaAtvBridgeConfigFlow()
+
+        async def raise_tls(*_args: Any, **_kwargs: Any) -> None:
+            raise BridgeTlsHandshakeError("TLS handshake failed")
+
+        async def raise_tcp(*_args: Any, **_kwargs: Any) -> None:
+            raise BridgeConnectionError("TCP refused")
+
+        discovery_info = types.SimpleNamespace(host="10.90.20.202", port=8765, properties={})
+
+        monkeypatch.setattr(config_flow, "async_fetch_info", raise_tls)
+        user_tls = await flow.async_step_user({"host": "10.90.20.202", "port": 8765})
+        assert user_tls["errors"]["base"] == "tls_handshake_failed"
+        zc_tls = await flow.async_step_zeroconf(discovery_info)
+        assert zc_tls == {"type": "abort", "reason": "tls_handshake_failed"}
+
+        monkeypatch.setattr(config_flow, "async_fetch_info", raise_tcp)
+        user_tcp = await flow.async_step_user({"host": "10.90.20.202", "port": 8765})
+        assert user_tcp["errors"]["base"] == "cannot_connect"
+        zc_tcp = await flow.async_step_zeroconf(discovery_info)
+        assert zc_tcp == {"type": "abort", "reason": "cannot_connect"}
+    finally:
+        sys.modules.pop(target_module, None)
+
+
+def test_media_player_ha_2026_8_no_standby_enum(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify media_player imports and maps screen_off cleanly without MediaPlayerState.STANDBY."""
+    import enum
+
+    from custom_components.ha_atv_bridge.models import BridgeState, MediaSnapshot, StateSnapshot
+
+    class FakeMediaPlayerState(enum.StrEnum):
+        OFF = "off"
+        ON = "on"
+        IDLE = "idle"
+        PLAYING = "playing"
+        PAUSED = "paused"
+        BUFFERING = "buffering"
+
+    class FakeMediaPlayerEntityFeature(enum.IntFlag):
+        PAUSE = 1
+        STOP = 4096
+        PREVIOUS_TRACK = 16
+        NEXT_TRACK = 32
+        PLAY = 16384
+
+    class FakeMediaPlayerDeviceClass(enum.StrEnum):
+        TV = "tv"
+
+    class FakeMediaType(enum.StrEnum):
+        VIDEO = "video"
+        MUSIC = "music"
+        GAME = "game"
+
+    class FakeCoordinatorEntity:
+        def __class_getitem__(cls, _item: Any) -> type[FakeCoordinatorEntity]:
+            return cls
+
+        def __init__(self, coordinator: Any) -> None:
+            self.coordinator = coordinator
+
+    class FakeDataUpdateCoordinator:
+        def __class_getitem__(cls, _item: Any) -> type[FakeDataUpdateCoordinator]:
+            return cls
+
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+    target_modules = (
+        "custom_components.ha_atv_bridge.coordinator",
+        "custom_components.ha_atv_bridge.entity",
+        "custom_components.ha_atv_bridge.media_player",
+    )
+
+    fake_modules: dict[str, types.ModuleType] = {
+        "homeassistant": _make_module("homeassistant"),
+        "homeassistant.components": _make_module("homeassistant.components"),
+        "homeassistant.components.media_player": _make_module(
+            "homeassistant.components.media_player",
+            MediaPlayerDeviceClass=FakeMediaPlayerDeviceClass,
+            MediaPlayerEntity=object,
+            MediaPlayerEntityFeature=FakeMediaPlayerEntityFeature,
+            MediaPlayerState=FakeMediaPlayerState,
+            MediaType=FakeMediaType,
+        ),
+        "homeassistant.config_entries": _make_module(
+            "homeassistant.config_entries",
+            ConfigEntry=object,
+        ),
+        "homeassistant.core": _make_module(
+            "homeassistant.core",
+            HomeAssistant=object,
+        ),
+        "homeassistant.helpers": _make_module("homeassistant.helpers"),
+        "homeassistant.helpers.device_registry": _make_module(
+            "homeassistant.helpers.device_registry",
+            DeviceInfo=dict,
+        ),
+        "homeassistant.helpers.entity_platform": _make_module(
+            "homeassistant.helpers.entity_platform",
+            AddEntitiesCallback=object,
+        ),
+        "homeassistant.helpers.update_coordinator": _make_module(
+            "homeassistant.helpers.update_coordinator",
+            CoordinatorEntity=FakeCoordinatorEntity,
+            DataUpdateCoordinator=FakeDataUpdateCoordinator,
+        ),
+    }
+
+    for mod_name in target_modules:
+        monkeypatch.delitem(sys.modules, mod_name, raising=False)
+    for mod_name, mod in fake_modules.items():
+        monkeypatch.setitem(sys.modules, mod_name, mod)
+
+    try:
+        assert not hasattr(FakeMediaPlayerState, "STANDBY")
+        media_player_mod = importlib.import_module(target_modules[2])
+
+        data = BridgeState(
+            connected=True,
+            device_id="dev-123",
+            state=StateSnapshot(screen_on=False, media=MediaSnapshot(state="stopped")),
+        )
+        for option_value, expected in (
+            ("off", FakeMediaPlayerState.OFF),
+            ("standby", FakeMediaPlayerState.OFF),
+            ("idle", FakeMediaPlayerState.IDLE),
+        ):
+            coord = types.SimpleNamespace(
+                data=data,
+                entry=types.SimpleNamespace(entry_id="entry-1", data={}),
+                standby_state=option_value,
+            )
+            entity = media_player_mod.BridgeMediaPlayer(coord)
+            assert entity.state == expected
+    finally:
+        for mod_name in target_modules:
+            sys.modules.pop(mod_name, None)

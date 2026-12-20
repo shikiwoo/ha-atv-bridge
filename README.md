@@ -33,6 +33,7 @@ Stock Android TV Remote / ADB polling in Home Assistant struggles with:
 
 - **Protocol Specification:** [`protocol/SPEC.md`](protocol/SPEC.md) (v1)
 - **Shared Test Vectors:** [`protocol/vectors/v1_messages.json`](protocol/vectors/v1_messages.json)
+- **Troubleshooting:** [`docs/troubleshooting.md`](docs/troubleshooting.md) (TLS/ALPN handshake failures & mDNS diagnostics)
 
 ## Quickstart
 

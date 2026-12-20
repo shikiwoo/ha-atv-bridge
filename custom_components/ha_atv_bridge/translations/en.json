@@ -26,7 +26,8 @@
       }
     },
     "error": {
-      "cannot_connect": "Unable to connect to the TV bridge.",
+      "cannot_connect": "Unable to connect to the TV bridge (TCP connection refused or timed out).",
+      "tls_handshake_failed": "Connected to the TV bridge, but the TLS handshake failed. Check the TV app logs.",
       "invalid_pin": "Invalid, expired, or malformed 6-digit PIN.",
       "rate_limited": "Too many failed pairing attempts. Wait 60 seconds and try again.",
       "cert_mismatch": "TLS certificate fingerprint did not match the expected value.",
@@ -35,7 +36,8 @@
     },
     "abort": {
       "already_configured": "This Android TV is already configured.",
-      "cannot_connect": "Unable to connect to the discovered TV bridge.",
+      "cannot_connect": "Unable to connect to the discovered TV bridge (TCP connection refused or timed out).",
+      "tls_handshake_failed": "Connected to the discovered TV bridge, but the TLS handshake failed.",
       "cert_mismatch": "Discovered TLS certificate fingerprint does not match the device announcement.",
       "unsupported_protocol": "The TV bridge app uses an unsupported protocol version.",
       "reauth_successful": "Re-authentication succeeded."

@@ -44,9 +44,9 @@ _CONTENT_TYPE_MAP: dict[str, MediaType | str] = {
 }
 
 _STANDBY_STATE_MAP: dict[str, MediaPlayerState] = {
-    "standby": MediaPlayerState.STANDBY,
     "off": MediaPlayerState.OFF,
     "idle": MediaPlayerState.IDLE,
+    "standby": MediaPlayerState.OFF,  # Legacy option fallback (STANDBY removed in HA 2026.8)
 }
 
 
@@ -83,7 +83,7 @@ class BridgeMediaPlayer(BridgeEntity, MediaPlayerEntity):
         st = data.state
         if st.screen_on is False:
             standby_opt = self.coordinator.standby_state
-            return _STANDBY_STATE_MAP.get(standby_opt, MediaPlayerState.STANDBY), "power"
+            return _STANDBY_STATE_MAP.get(standby_opt, MediaPlayerState.OFF), "power"
 
         media_state = st.media.state
         if media_state == "playing":
